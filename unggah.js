@@ -73,25 +73,47 @@ const xmlDoc = s => {
 };
 const byTag = (el, t) => [...el.getElementsByTagNameNS('*', t)];
 const colIndex = ref => { let n = 0; for (const ch of ref) { const c = ch.charCodeAt(0); if (c < 65 || c > 90) break; n = n * 26 + c - 64; } return n - 1; };
-async function readXlsx(buf) {
-  const part = zipOpen(buf), wbText = await part('xl/workbook.xml'); if (!wbText) throw new Error('File bukan Excel .xlsx yang utuh.');
-  const wb = xmlDoc(wbText), sheets = byTag(wb, 'sheet'), pick = sheets.find(s => s.getAttribute('name')?.toLowerCase() === 'data') || sheets[0];
-  if (!pick) throw new Error('Tidak ada lembar kerja di dalam file.');
-  const date1904 = ['1', 'true'].includes(byTag(wb, 'workbookPr')[0]?.getAttribute('date1904'));
-  const rid = [...pick.attributes].find(a => a.localName === 'id')?.value, rels = xmlDoc(await part('xl/_rels/workbook.xml.rels') || '<r/>');
-  const target = byTag(rels, 'Relationship').find(r => r.getAttribute('Id') === rid)?.getAttribute('Target') || 'worksheets/sheet1.xml';
-  const sheet = await part(target.startsWith('/') ? target.slice(1) : 'xl/' + target); if (!sheet) throw new Error('Lembar kerja tidak terbaca.');
-  const sst = await part('xl/sharedStrings.xml'), plain = si => byTag(si, 't').filter(t => t.parentNode.localName !== 'rPh').map(t => t.textContent).join('');
-  const shared = sst ? byTag(xmlDoc(sst), 'si').map(plain) : [], rows = [];
-  for (const [n, row] of byTag(xmlDoc(sheet), 'row').entries()) {
-    if (n && n % UG_CHUNK === 0) await ugPause();
-    const line = +row.getAttribute('r') || rows.length + 1, cells = []; let next = 0;
+// Pembaca XLSX dan pemeriksa impor dipecah per langkah (urutan baca dan urutan pesan galat sama dengan sebelumnya)
+const XL = {
+  plain: si => byTag(si, 't').filter(t => t.parentNode.localName !== 'rPh').map(t => t.textContent).join(''),
+  async sheetPath(part, pick) {
+    const rid = [...pick.attributes].find(a => a.localName === 'id')?.value, rels = xmlDoc(await part('xl/_rels/workbook.xml.rels') || '<r/>');
+    const target = byTag(rels, 'Relationship').find(r => r.getAttribute('Id') === rid)?.getAttribute('Target') || 'worksheets/sheet1.xml';
+    return target.startsWith('/') ? target.slice(1) : 'xl/' + target;
+  },
+  async open(buf) {
+    const part = zipOpen(buf), wbText = await part('xl/workbook.xml'); if (!wbText) throw new Error('File bukan Excel .xlsx yang utuh.');
+    const wb = xmlDoc(wbText), sheets = byTag(wb, 'sheet'), pick = sheets.find(s => s.getAttribute('name')?.toLowerCase() === 'data') || sheets[0];
+    if (!pick) throw new Error('Tidak ada lembar kerja di dalam file.');
+    const date1904 = ['1', 'true'].includes(byTag(wb, 'workbookPr')[0]?.getAttribute('date1904'));
+    const sheet = await part(await XL.sheetPath(part, pick)); if (!sheet) throw new Error('Lembar kerja tidak terbaca.');
+    const sst = await part('xl/sharedStrings.xml');
+    return {sheet, date1904, shared: sst ? byTag(xmlDoc(sst), 'si').map(XL.plain) : []};
+  },
+  value(c, t, raw, shared) {
+    if (t === 's') return shared[+raw] ?? '';
+    if (t === 'inlineStr') return XL.plain(byTag(c, 'is')[0] || c);
+    if (t === 'str') return raw;
+    if (t === 'b') return raw === '1';
+    if (t === 'e') return '#GALAT';
+    return raw === '' ? '' : Number(raw);
+  },
+  row(row, fallback, shared) {
+    const line = +row.getAttribute('r') || fallback, cells = []; let next = 0;
     for (const c of byTag(row, 'c')) {
       const ref = c.getAttribute('r'), i = ref ? colIndex(ref) : next, t = c.getAttribute('t'), raw = byTag(c, 'v')[0]?.textContent ?? ''; next = i + 1;
       if (i < 0 || i > 16383) continue;
-      cells[i] = t === 's' ? shared[+raw] ?? '' : t === 'inlineStr' ? plain(byTag(c, 'is')[0] || c) : t === 'str' ? raw : t === 'b' ? raw === '1' : t === 'e' ? '#GALAT' : raw === '' ? '' : Number(raw);
+      cells[i] = XL.value(c, t, raw, shared);
     }
-    if (cells.some(x => x !== undefined && String(x).trim() !== '')) rows.push({line, cells});
+    return {line, cells};
+  },
+};
+async function readXlsx(buf) {
+  const {sheet, date1904, shared} = await XL.open(buf), rows = [];
+  for (const [n, row] of byTag(xmlDoc(sheet), 'row').entries()) {
+    if (n && n % UG_CHUNK === 0) await ugPause();
+    const r = XL.row(row, rows.length + 1, shared);
+    if (r.cells.some(x => x !== undefined && String(x).trim() !== '')) rows.push(r);
     if (rows.length > XL_MAX_ROWS + 1) throw new Error(`Paling banyak ${XL_MAX_ROWS.toLocaleString('id-ID')} baris per file. Pecah file menjadi beberapa bagian.`);
   }
   return {rows, date1904};
@@ -155,21 +177,23 @@ function dateOf(raw, label, date1904) {
   if (!out) throw new Error(`${label}: tulis tanggal seperti 31/12/2026`);
   return out;
 }
+// Isi sel per jenis kolom; jenis lain (teks) dipotong sesuai panjang maksimum
+XL.CELL = {
+  date: (c, raw, date1904) => dateOf(raw, c.h, date1904),
+  money(c, raw) { const n = numberOf(raw, c.h); if (n < 0 && !c.neg) throw new Error(`${c.h} tidak boleh negatif`); return Math.round(n); },
+  qty(c, raw) { const n = typeof raw === 'number' ? raw : parseQty(String(raw).replace(/[^\d.,-]/g, '')); if (!(n >= 0) || (typeof raw !== 'number' && !hasDigit(String(raw)))) throw new Error(`${c.h} harus berisi angka`); return cleanQty(n); },
+  int(c, raw) { const n = numberOf(raw, c.h); if (n < 0) throw new Error(`${c.h} tidak boleh negatif`); return Math.round(n); },
+  pct(c, raw) { const n = typeof raw === 'number' ? raw : parseQty(String(raw).replace('%', '')); if (!(n >= 0 && n <= 100)) throw new Error(`${c.h} harus 0 sampai 100`); return n; },
+  bool(c, raw) { const s = norm(raw); if (raw === true || ['ya', 'y', 'true', '1'].includes(s)) return true; if (raw === false || ['tidak', 't', 'n', 'false', '0'].includes(s)) return false; throw new Error(`${c.h} harus Ya atau Tidak`); },
+  enum(c, raw) { const s = norm(raw), hit = Object.entries(c.opts).find(([k, v]) => norm(k) === s || norm(v) === s); if (!hit) throw new Error(`${c.h}: "${String(raw).slice(0, 40)}" tidak ada di daftar`); return hit[0]; },
+  digits(c, raw) { if (typeof raw === 'number' && String(raw).length >= 15) throw new Error(`${c.h} terbaca sebagai angka sehingga digit terakhir bisa berubah. Format kolomnya sebagai Teks, lalu ketik ulang`); return String(raw).replace(/\s/g, '').slice(0, c.max || 30); },
+};
 function cellValue(c, raw, date1904) {
   const empty = raw === undefined || raw === null || String(raw).trim() === '';
   if (empty) { if (c.req) throw new Error(`${c.h} wajib diisi`); return ''; }
   if (raw === '#GALAT') throw new Error(`${c.h} berisi rumus yang gagal`);
-  switch (c.t) {
-    case 'date': return dateOf(raw, c.h, date1904);
-    case 'money': { const n = numberOf(raw, c.h); if (n < 0 && !c.neg) throw new Error(`${c.h} tidak boleh negatif`); return Math.round(n); }
-    case 'qty': { const n = typeof raw === 'number' ? raw : parseQty(String(raw).replace(/[^\d.,-]/g, '')); if (!(n >= 0) || (typeof raw !== 'number' && !hasDigit(String(raw)))) throw new Error(`${c.h} harus berisi angka`); return cleanQty(n); }
-    case 'int': { const n = numberOf(raw, c.h); if (n < 0) throw new Error(`${c.h} tidak boleh negatif`); return Math.round(n); }
-    case 'pct': { const n = typeof raw === 'number' ? raw : parseQty(String(raw).replace('%', '')); if (!(n >= 0 && n <= 100)) throw new Error(`${c.h} harus 0 sampai 100`); return n; }
-    case 'bool': { const s = norm(raw); if (raw === true || ['ya', 'y', 'true', '1'].includes(s)) return true; if (raw === false || ['tidak', 't', 'n', 'false', '0'].includes(s)) return false; throw new Error(`${c.h} harus Ya atau Tidak`); }
-    case 'enum': { const s = norm(raw), hit = Object.entries(c.opts).find(([k, v]) => norm(k) === s || norm(v) === s); if (!hit) throw new Error(`${c.h}: "${String(raw).slice(0, 40)}" tidak ada di daftar`); return hit[0]; }
-    case 'digits': if (typeof raw === 'number' && String(raw).length >= 15) throw new Error(`${c.h} terbaca sebagai angka sehingga digit terakhir bisa berubah. Format kolomnya sebagai Teks, lalu ketik ulang`); return String(raw).replace(/\s/g, '').slice(0, c.max || 30);
-    default: return String(raw).trim().slice(0, c.max || 120);
-  }
+  const f = Object.hasOwn(XL.CELL, c.t) ? XL.CELL[c.t] : null;
+  return f ? f(c, raw, date1904) : String(raw).trim().slice(0, c.max || 120);
 }
 
 /* ---------- Pencarian data rujukan ---------- */
@@ -220,35 +244,58 @@ function tradeRow(kind) {
     return row;
   };
 }
+Object.assign(XL, {
+  tradeOpen(v) {
+    noLock(v.date);
+    if (state.trades.some(t => t.ref === v.ref) || state.tx.some(t => t.ref === v.ref)) throw new Error(`No. bukti ${v.ref} sudah dipakai`);
+  },
+  tradeAcc(v, sale) {
+    const credit = v.pay === 'credit', acc = credit ? null : accRef(v.account || '', 'Akun kas/bank');
+    if (credit && sale && !v.party) throw new Error('Isi pelanggan untuk penjualan kredit');
+    return {credit, acc};
+  },
+  tradeDue(v, sale, cust, credit) {
+    const terms = sale ? cust?.terms : findBy(state.vendors, v.party, 'name')?.terms;
+    const due = !credit ? '' : v.due || (terms ? days(v.date, terms) : '');
+    if (due && due < v.date) throw new Error('Jatuh tempo tidak boleh sebelum tanggal');
+    return due;
+  },
+  // Dokumen jual/beli dirakit per kelompok kunci; urutan kunci dan urutan pemanggilan (uid, rujukan yang bisa gagal) tetap
+  tradeHead: (kind, v, g, sale, credit, n) => ({id: uid(), created: Date.now() + n, kind, date: v.date, ref: v.ref, lines: g.lines, discount: v.discount || 0, extra: sale ? 0 : v.extra || 0, pay: credit ? 'credit' : 'cash'}),
+  tradeParty: (v, sale, acc, due) => ({vendorId: sale ? null : findBy(state.vendors, v.party, 'name').id, party: sale ? v.party : '', accountId: acc?.id || null, due, desc: v.desc, srcId: null, whId: whRef(v.wh),
+    salesId: sale && v.sales ? ref(state.salespeople, v.sales, 'Tenaga penjual', 'name').id : null}),
+  tradeWapu: (v, sale, cust) => ({wapu: sale && (v.wapu === '' ? !!cust?.wapu : v.wapu), wapuKind: 'other', cut: sale && (v.cut === '' ? (v.wapu === '' ? !!cust?.wapu : v.wapu) : v.cut)}),
+  tradeTail: (v, sale, cust) => ({fpNo: v.fpNo, fpDate: v.fpDate, poNo: sale ? v.poNo : '', custAddr: cust?.address || '', custNpwp: cust?.npwp || ''}),
+  tradeLimit(d, g, cust, pending) {
+    const used = custOpen(cust.name) + (pending.get(cust.name) || 0) + tradePay(d); pending.set(cust.name, used - custOpen(cust.name));
+    if (used > cust.limit) { const m = `Melebihi batas kredit ${cust.name}: ${rp(cust.limit)}`; if (!canApprove()) throw new Error(m + '. Perlu persetujuan pimpinan atau keuangan'); g.row.warn = m; }
+  },
+  tradeOne(kind, g, cust, cands, pending) {
+    const v = g.v, sale = kind === 'sale';
+    XL.tradeOpen(v);
+    const {credit, acc} = XL.tradeAcc(v, sale);
+    const due = XL.tradeDue(v, sale, cust, credit);
+    const d = {...XL.tradeHead(kind, v, g, sale, credit, cands.length), ...XL.tradeParty(v, sale, acc, due), ...XL.tradeWapu(v, sale, cust), ...XL.tradeTail(v, sale, cust)};
+    Object.assign(d, taxCalc(d));
+    if (tradeTotal(d) <= 0 || tradePay(d) <= 0) throw new Error('Total harus lebih dari 0');
+    if (sale && credit && cust?.limit) XL.tradeLimit(d, g, cust, pending);
+    cands.push(d);
+    g.row.doc = true;
+    g.row.apply = () => { state.trades.push(d); postTrade(d); log('tambah', 'jual beli', d.id, tradeSummary(d)); };
+  },
+  tradeStock(x, cands) {
+    const before = M().stock.neg, r = stockCalc([...state.trades, ...cands]), neg = [...r.neg].filter(id => !before.has(id));
+    if (neg.length) for (const g of x.groups.values()) { const hit = g.lines.find(l => neg.includes(l.itemId)); if (hit) { g.row.err = `Stok tidak cukup: ${itemOf(hit.itemId)?.name}`; delete g.row.apply; } }
+  },
+});
 function tradeFinish(kind) {
   return x => {
     const cands = [], pending = new Map();
     for (const g of x.groups.values()) {
-      const v = g.v, sale = kind === 'sale', cust = sale ? custByName(v.party) : null;
-      try {
-        noLock(v.date);
-        if (state.trades.some(t => t.ref === v.ref) || state.tx.some(t => t.ref === v.ref)) throw new Error(`No. bukti ${v.ref} sudah dipakai`);
-        const credit = v.pay === 'credit', acc = credit ? null : accRef(v.account || '', 'Akun kas/bank');
-        if (credit && sale && !v.party) throw new Error('Isi pelanggan untuk penjualan kredit');
-        const terms = sale ? cust?.terms : findBy(state.vendors, v.party, 'name')?.terms;
-        const due = !credit ? '' : v.due || (terms ? days(v.date, terms) : '');
-        if (due && due < v.date) throw new Error('Jatuh tempo tidak boleh sebelum tanggal');
-        const d = {id: uid(), created: Date.now() + cands.length, kind, date: v.date, ref: v.ref, lines: g.lines, discount: v.discount || 0, extra: sale ? 0 : v.extra || 0, pay: credit ? 'credit' : 'cash',
-          vendorId: sale ? null : findBy(state.vendors, v.party, 'name').id, party: sale ? v.party : '', accountId: acc?.id || null, due, desc: v.desc, srcId: null, whId: whRef(v.wh), salesId: sale && v.sales ? ref(state.salespeople, v.sales, 'Tenaga penjual', 'name').id : null,
-          wapu: sale && (v.wapu === '' ? !!cust?.wapu : v.wapu), wapuKind: 'other', cut: sale && (v.cut === '' ? (v.wapu === '' ? !!cust?.wapu : v.wapu) : v.cut), fpNo: v.fpNo, fpDate: v.fpDate, poNo: sale ? v.poNo : '', custAddr: cust?.address || '', custNpwp: cust?.npwp || ''};
-        Object.assign(d, taxCalc(d));
-        if (tradeTotal(d) <= 0 || tradePay(d) <= 0) throw new Error('Total harus lebih dari 0');
-        if (sale && credit && cust?.limit) {
-          const used = custOpen(cust.name) + (pending.get(cust.name) || 0) + tradePay(d); pending.set(cust.name, used - custOpen(cust.name));
-          if (used > cust.limit) { const m = `Melebihi batas kredit ${cust.name}: ${rp(cust.limit)}`; if (!canApprove()) throw new Error(m + '. Perlu persetujuan pimpinan atau keuangan'); g.row.warn = m; }
-        }
-        cands.push(d);
-        g.row.doc = true;
-        g.row.apply = () => { state.trades.push(d); postTrade(d); log('tambah', 'jual beli', d.id, tradeSummary(d)); };
-      } catch (e) { g.row.err = e.message; }
+      const cust = kind === 'sale' ? custByName(g.v.party) : null;
+      try { XL.tradeOne(kind, g, cust, cands, pending); } catch (e) { g.row.err = e.message; }
     }
-    const before = M().stock.neg, r = stockCalc([...state.trades, ...cands]), neg = [...r.neg].filter(id => !before.has(id));
-    if (neg.length) for (const g of x.groups.values()) { const hit = g.lines.find(l => neg.includes(l.itemId)); if (hit) { g.row.err = `Stok tidak cukup: ${itemOf(hit.itemId)?.name}`; delete g.row.apply; } }
+    XL.tradeStock(x, cands);
   };
 }
 
@@ -281,6 +328,15 @@ function txRefCheck(v, x) {
   x.refs.set(k, x.line);
   if (state.tx.some(t => t.ref === v.ref)) throw new Error(`No. bukti ${v.ref} sudah dipakai`);
 }
+Object.assign(XL, {
+  // Stok buku opname dihitung sekali per tanggal (atau sekali per gudang), bukan per baris
+  opPrime(v, x) {
+    x.stockAt ||= new Map();
+    if (state.warehouses.length) x.whs ||= whStock(); else if (!x.stockAt.has(v.date)) x.stockAt.set(v.date, stockAsOf(v.date));
+  },
+  opBook: (v, x, whId, it) => (x.whs ? x.whs.get(whId || '')?.get(it.id) || 0 : x.stockAt.get(v.date).get(it.id)?.qty || 0),
+  opWarn: diff => (diff ? `Selisih ${diff > 0 ? '+' : ''}${fmtQty(diff)}` : ''),
+});
 const UNGGAH = {
   customers: {title: 'Pelanggan', group: 'Penjualan', roles: ['sales'], update: true, desc: 'Daftar pelanggan, kontak, tempo, dan batas kredit.',
     cols: [R('name', 'Nama Pelanggan', 'text', {ex: 'PT Maju Bersama'}), C('pic', 'Kontak PIC', 'text', {ex: 'Budi'}), C('phone', 'Telepon', 'digits', {max: 40, ex: '08xxxxxxxxxx'}), C('email', 'Email', 'text', {ex: 'beli@contoh.co.id'}), C('npwp', 'NPWP', 'digits', {ex: '16 angka tanpa titik'}),
@@ -317,10 +373,9 @@ const UNGGAH = {
       const k = norm(v.ref), g = x.groups.get(k), whId = whRef(v.wh);
       if (g && (g.v.date !== v.date || g.whId !== whId)) throw new Error(`No. bukti ${v.ref} sudah dipakai baris ${g.line} dengan tanggal atau gudang berbeda`);
       if (g?.lines.some(l => l.itemId === it.id)) throw new Error(`${it.name} tertulis dua kali di dokumen ini`);
-      x.stockAt ||= new Map(); // stok dihitung sekali per tanggal, bukan per baris
-      if (state.warehouses.length) x.whs ||= whStock(); else if (!x.stockAt.has(v.date)) x.stockAt.set(v.date, stockAsOf(v.date));
-      const book = x.whs ? x.whs.get(whId || '')?.get(it.id) || 0 : x.stockAt.get(v.date).get(it.id)?.qty || 0;
-      const line = {itemId: it.id, counted: v.counted, diff: Math.round((v.counted - book) * 1000) / 1000}, row = {label: `${v.ref} · ${it.name}`, mode: 'baru', warn: line.diff ? `Selisih ${line.diff > 0 ? '+' : ''}${fmtQty(line.diff)}` : ''};
+      XL.opPrime(v, x);
+      const book = XL.opBook(v, x, whId, it);
+      const line = {itemId: it.id, counted: v.counted, diff: Math.round((v.counted - book) * 1000) / 1000}, row = {label: `${v.ref} · ${it.name}`, mode: 'baru', warn: XL.opWarn(line.diff)};
       if (g) g.lines.push(line); else x.groups.set(k, {v, whId, line: x.line, lines: [line], row});
       return row;
     },

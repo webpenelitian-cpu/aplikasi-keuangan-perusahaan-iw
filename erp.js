@@ -3,7 +3,7 @@
 /* Modul ERP: perusahaan bersama (banyak pengguna), penjualan & CRM, pembelian & gudang, akuntansi lanjutan, dan SDM lanjutan.
    Berkas ini dimuat setelah app.js dan memakai fungsi serta data yang sama. */
 
-const APP_VERSION = '54'; // samakan dengan versi CACHE di sw.js
+const APP_VERSION = '55'; // samakan dengan versi CACHE di sw.js
 const ROLES = {owner: 'Pimpinan', finance: 'Keuangan', sales: 'Penjualan', warehouse: 'Gudang & pembelian', hr: 'SDM', viewer: 'Hanya lihat'};
 const ROLE_VIEWS = {sales: ['dashboard', 'transaksi', 'jualbeli', 'erp', 'hutang', 'unggah', 'laporan', 'panduan', 'pengaturan'], warehouse: ['dashboard', 'transaksi', 'jualbeli', 'erp', 'hutang', 'unggah', 'laporan', 'panduan', 'pengaturan'],
   hr: ['dashboard', 'karyawan', 'unggah', 'laporan', 'panduan', 'pengaturan'], viewer: ['dashboard', 'laporan', 'panduan', 'pengaturan']};
@@ -482,20 +482,47 @@ function efLock(locked) {
 }
 $('efFields').addEventListener('input', e => { if (e.target.dataset.money) { const n = parseMoney(e.target.value); e.target.value = n ? n.toLocaleString('id-ID') : ''; } });
 $('btnEfCancel').onclick = () => $('efDialog').close();
+// Isian formulir ERP: dibaca per kolom, diperiksa, lalu disimpan (urutan pemeriksaan sama dengan sebelumnya)
+Object.assign(DLG, {
+  efValue(x, el) {
+    if (x.type === 'check') return el.checked;
+    if (x.type === 'money') return parseMoney(el.value);
+    if (x.type === 'int') return Math.abs(parseInt(el.value) || 0);
+    return x.type === 'qty' ? parseQty(el.value) : el.value.trim();
+  },
+  efFieldError(x, v) {
+    if ((x.req || (x.type === 'date' && !x.opt)) && !v) return 'Isi ' + x.label.toLowerCase();
+    if (x.type === 'date' && v && !cleanDate(v)) return 'Tanggal tidak valid';
+    return '';
+  },
+  efRead(f) {
+    const d = {};
+    for (const x of f.fields) {
+      d[x.k] = DLG.efValue(x, $('ef-' + x.k));
+      const err = DLG.efFieldError(x, d[x.k]);
+      if (err) return {d, err};
+    }
+    return {d, err: ''};
+  },
+  efLockError: (f, d) => (f.dated && (isLocked(d.date) || (formRec && isLocked(formRec.date))) ? lockMsg() : ''),
+  efRecordError(f, d) {
+    if (formRec && f.prep === FORMS.transfers.prep) d.qty ||= formRec.qty;
+    const err = f.prep?.(d); if (err) return err;
+    if (d.ref && state[f.col].some(x => x !== formRec && x.ref === d.ref)) return `No. bukti ${d.ref} sudah dipakai`;
+    return '';
+  },
+  efStore(f, d) {
+    if (formRec) { Object.assign(formRec, d); log('ubah', f.col, formRec.id, d.name || d.ref || d.date || f.title); }
+    else { formRec = {id: uid(), created: Date.now(), ...d}; state[f.col].push(formRec); log('tambah', f.col, formRec.id, d.name || d.ref || d.date || f.title); }
+  },
+});
 $('efForm').onsubmit = e => {
-  const fail = m => { e.preventDefault(); toast(m); }, f = FORMS[formKey], d = {};
-  for (const x of f.fields) {
-    const el = $('ef-' + x.k);
-    d[x.k] = x.type === 'check' ? el.checked : x.type === 'money' ? parseMoney(el.value) : x.type === 'int' ? Math.abs(parseInt(el.value) || 0) : x.type === 'qty' ? parseQty(el.value) : el.value.trim();
-    if ((x.req || (x.type === 'date' && !x.opt)) && !d[x.k]) return fail('Isi ' + x.label.toLowerCase());
-    if (x.type === 'date' && d[x.k] && !cleanDate(d[x.k])) return fail('Tanggal tidak valid');
-  }
-  if (f.dated && (isLocked(d.date) || (formRec && isLocked(formRec.date)))) return fail(lockMsg());
-  if (formRec && f.prep === FORMS.transfers.prep) d.qty ||= formRec.qty;
-  const err = f.prep?.(d); if (err) return fail(err);
-  if (d.ref && state[f.col].some(x => x !== formRec && x.ref === d.ref)) return fail(`No. bukti ${d.ref} sudah dipakai`);
-  if (formRec) { Object.assign(formRec, d); log('ubah', f.col, formRec.id, d.name || d.ref || d.date || f.title); }
-  else { formRec = {id: uid(), created: Date.now(), ...d}; state[f.col].push(formRec); log('tambah', f.col, formRec.id, d.name || d.ref || d.date || f.title); }
+  const fail = m => { e.preventDefault(); toast(m); }, f = FORMS[formKey];
+  const {d, err} = DLG.efRead(f);
+  if (err) return fail(err);
+  const bad = DLG.efLockError(f, d) || DLG.efRecordError(f, d);
+  if (bad) return fail(bad);
+  DLG.efStore(f, d);
   f.after?.(formRec);
   save(); toast('Tersimpan');
 };
@@ -529,30 +556,44 @@ $('oLines').addEventListener('input', e => {
   $('oTotal').replaceChildren('Total ', el('b', null, rp(ordLines.reduce((s, x) => s + x.qty * x.price, 0))));
 });
 $('btnOAddLine').onclick = () => { ordLines.push({itemId: '', qty: 1, price: 0}); renderOrdLines(); };
+Object.assign(DLG, {
+  ordHead(o, k) {
+    $('oTitle').textContent = k.label + (ordEditing ? ' ' + o.ref : ' baru');
+    $('oDate').value = o.date; $('oDue').value = o.due || ''; $('oNote').value = o.note || '';
+    $('oRef').value = o.ref || refOrder(o.kind, o.date);
+    $('oPartyLabel').textContent = k.side === 'sale' ? 'Pelanggan' : 'Vendor';
+    fillSelect($('oParty'), k.side === 'sale' ? state.customers : state.vendors, 'Pilih…', x => x.name);
+    $('oParty').value = o.partyId || '';
+  },
+  ordFlowButtons(o, k, st) {
+    $('btnOApprove').style.display = st === 'draft' && (!k.approval || canApprove()) ? '' : 'none';
+    $('btnOApprove').textContent = k.approval ? 'Setujui' : 'Konfirmasi';
+    $('btnONext').style.display = st === 'approved' && k.next && !orderNext(o) ? '' : 'none'; $('btnONext').textContent = k.nextLabel || '';
+  },
+  ordDocButtons(o, k, st) {
+    const rem = st === 'approved' && k.invoice ? orderRemain(o) : [];
+    $('btnOInv').style.display = rem.length ? '' : 'none'; $('btnOInv').textContent = k.side === 'sale' ? 'Buat invoice' : 'Terima barang';
+    $('btnODeliv').style.display = st === 'approved' && o.kind === 'so' ? '' : 'none';
+    $('btnOPrint').style.display = ordEditing ? '' : 'none';
+  },
+  ordCancelButton(o, st) {
+    $('btnOCancel').style.display = st && st !== 'cancelled' && !state.trades.some(t => t.srcId === o.id) && !orderNext(o) ? '' : 'none';
+  },
+});
 function openOrder(id, seed) {
   ordEditing = id ? state.orders.find(o => o.id === id) : null;
   const o = ordEditing || seed || {kind: erpTab, date: today(), status: 'draft', lines: []}, k = ORDER_KINDS[o.kind];
   ordKind = o.kind; ordLines = o.lines.length ? o.lines.map(l => ({...l})) : [{itemId: '', qty: 1, price: 0}];
-  $('oTitle').textContent = k.label + (ordEditing ? ' ' + o.ref : ' baru');
-  $('oDate').value = o.date; $('oDue').value = o.due || ''; $('oNote').value = o.note || '';
-  $('oRef').value = o.ref || refOrder(o.kind, o.date);
-  $('oPartyLabel').textContent = k.side === 'sale' ? 'Pelanggan' : 'Vendor';
-  fillSelect($('oParty'), k.side === 'sale' ? state.customers : state.vendors, 'Pilih…', x => x.name);
-  $('oParty').value = o.partyId || '';
+  DLG.ordHead(o, k);
   const fixed = ordEditing && (o.status !== 'draft' || isLocked(o.date));
   $('oForm').querySelectorAll('.bd input, .bd select, .bd textarea, .bd button').forEach(x => x.disabled = !!fixed);
   renderOrdLines();
   $('oForm').querySelectorAll('#oLines input, #oLines select, #oLines button').forEach(x => x.disabled = !!fixed);
   const st = ordEditing && o.status;
   $('btnOSave').style.display = fixed ? 'none' : '';
-  $('btnOApprove').style.display = st === 'draft' && (!k.approval || canApprove()) ? '' : 'none';
-  $('btnOApprove').textContent = k.approval ? 'Setujui' : 'Konfirmasi';
-  $('btnONext').style.display = st === 'approved' && k.next && !orderNext(o) ? '' : 'none'; $('btnONext').textContent = k.nextLabel || '';
-  const rem = st === 'approved' && k.invoice ? orderRemain(o) : [];
-  $('btnOInv').style.display = rem.length ? '' : 'none'; $('btnOInv').textContent = k.side === 'sale' ? 'Buat invoice' : 'Terima barang';
-  $('btnODeliv').style.display = st === 'approved' && o.kind === 'so' ? '' : 'none';
-  $('btnOPrint').style.display = ordEditing ? '' : 'none';
-  $('btnOCancel').style.display = st && st !== 'cancelled' && !state.trades.some(t => t.srcId === o.id) && !orderNext(o) ? '' : 'none';
+  DLG.ordFlowButtons(o, k, st);
+  DLG.ordDocButtons(o, k, st);
+  DLG.ordCancelButton(o, st);
   $('oDialog').showModal();
 }
 $('btnOClose').onclick = () => $('oDialog').close();
@@ -858,17 +899,38 @@ function salesDash() {
       panel('Tindak lanjut pelanggan', followUp.slice(0, 6).map(c => tr(txt(custOf(c.customerId)?.name), fmtDate(c.next), txt(c.channel))), 'Tidak ada tindak lanjut jatuh tempo.')]});
 }
 
+// Dasbor gudang: hitungan opname, peringatan, dan KPI (isi sama dengan sebelumnya)
+Object.assign(DLG, {
+  whCounts(now) {
+    const lastCount = new Map(); let counted = 0, match = 0, shrink = 0;
+    for (const a of state.adjusts) for (const l of a.lines) {
+      if ((lastCount.get(l.itemId) || '') < a.date) lastCount.set(l.itemId, a.date);
+      if (a.date >= days(now, -90)) { counted++; if (!l.diff) match++; }
+    }
+    for (const a of state.adjusts) if (a.date.startsWith(now.slice(0, 4))) shrink += Math.min(0, M().stock.adj.get(a.id) || 0);
+    return {lastCount, counted, match, shrink};
+  },
+  whAlerts({out, low, uncounted, draft, expired, soon}) {
+    return [
+      ...(out.length ? [['bad', `${out.length} barang habis: ${out.slice(0, 4).map(i => txt(i.name)).join(', ')}.`]] : []),
+      ...(low.length ? [['warn', `${low.length} barang di bawah batas minimum: ${low.slice(0, 4).map(i => txt(i.name)).join(', ')}. Ajukan pembelian.`]] : []),
+      ...(uncounted.length ? [['warn', `${uncounted.length} barang belum diopname 30 hari terakhir.`]] : []),
+      ...(draft.length ? [['warn', `${draft.length} permintaan/PO menunggu persetujuan.`]] : []),
+      ...(expired.length ? [['bad', `${expired.length} batch sudah kedaluwarsa.`]] : []),
+      ...(soon.length ? [['warn', `${soon.length} batch kedaluwarsa dalam 60 hari.`]] : []),
+    ];
+  },
+  whKpis({value, goods, out, low, counted, match, covered, shrink, turn}) {
+    return [['Nilai persediaan', rp(value), '', `${goods.length} jenis barang`], ['Stok habis / menipis', `${out.length} / ${low.length}`, out.length ? 'out' : ''], ['Akurasi opname', counted ? pct(match / counted * 100) : '—', '', counted ? `${match} dari ${counted} hitungan cocok, 90 hari` : 'Belum ada opname'],
+      ['Cakupan opname', goods.length ? pct(covered / goods.length * 100) : '—', '', `${covered} dari ${goods.length} barang, 30 hari`], ['Selisih opname tahun ini', rp(-shrink), shrink ? 'out' : '', 'Nilai kekurangan barang'], ['Perputaran stok', turn ? num1(turn) + '×' : '—', '', turn ? `Sekitar ${Math.round(365 / turn)} hari tersimpan` : 'HPP 12 bulan ÷ nilai stok']];
+  },
+});
 function warehouseDash() {
   const now = today(), st = M().stock.stock, goods = state.items.filter(i => i.kind === 'barang');
   const status = i => { const q = st.get(i.id)?.qty || 0; return q <= 0 ? 0 : i.minQty && q <= i.minQty ? 1 : 2; };
   const out = goods.filter(i => status(i) === 0), low = goods.filter(i => status(i) === 1);
   // Opname: akurasi = barang yang cocok dibanding barang yang dihitung; cakupan = barang yang dihitung 30 hari terakhir
-  const lastCount = new Map(); let counted = 0, match = 0, shrink = 0;
-  for (const a of state.adjusts) for (const l of a.lines) {
-    if ((lastCount.get(l.itemId) || '') < a.date) lastCount.set(l.itemId, a.date);
-    if (a.date >= days(now, -90)) { counted++; if (!l.diff) match++; }
-  }
-  for (const a of state.adjusts) if (a.date.startsWith(now.slice(0, 4))) shrink += Math.min(0, M().stock.adj.get(a.id) || 0);
+  const {lastCount, counted, match, shrink} = DLG.whCounts(now);
   const covered = goods.filter(i => (lastCount.get(i.id) || '') >= days(now, -30)).length, uncounted = goods.filter(i => (lastCount.get(i.id) || '') < days(now, -30));
   const yearAgo = days(now, -365), cost = salesIn(yearAgo, now).hpp, value = stockValue(), turn = value > 0 ? cost / value : 0;
   const lastSale = new Map(); state.trades.forEach(t => { if (t.kind === 'sale') t.lines.forEach(l => { if ((lastSale.get(l.itemId) || '') < t.date) lastSale.set(l.itemId, t.date); }); });
@@ -877,18 +939,10 @@ function warehouseDash() {
   const expired = state.batches.filter(b => b.exp && b.exp < now), soon = state.batches.filter(b => b.exp && b.exp >= now && b.exp <= days(now, 60));
   const label = st_ => [() => pill('Habis', 'out'), () => pill('Menipis', 'warn'), () => pill('Aman', 'in')][st_](); // simpul baru per baris
   const stockRows = goods.slice().sort((a, b) => status(a) - status(b) || a.name.localeCompare(b.name)).slice(0, 8).map(i => tr(txt(i.name), `${fmtQty(st.get(i.id)?.qty || 0)} ${txt(i.unit)}`, label(status(i))));
-  const alerts = [
-    ...(out.length ? [['bad', `${out.length} barang habis: ${out.slice(0, 4).map(i => txt(i.name)).join(', ')}.`]] : []),
-    ...(low.length ? [['warn', `${low.length} barang di bawah batas minimum: ${low.slice(0, 4).map(i => txt(i.name)).join(', ')}. Ajukan pembelian.`]] : []),
-    ...(uncounted.length ? [['warn', `${uncounted.length} barang belum diopname 30 hari terakhir.`]] : []),
-    ...(draft.length ? [['warn', `${draft.length} permintaan/PO menunggu persetujuan.`]] : []),
-    ...(expired.length ? [['bad', `${expired.length} batch sudah kedaluwarsa.`]] : []),
-    ...(soon.length ? [['warn', `${soon.length} batch kedaluwarsa dalam 60 hari.`]] : []),
-  ];
+  const alerts = DLG.whAlerts({out, low, uncounted, draft, expired, soon});
   const moved = dir => last6().map(ym => { let q = 0; for (const t of state.trades) if (t.date.startsWith(ym) && t.kind === dir) for (const l of t.lines) if (itemOf(l.itemId)?.kind === 'barang') q += l.qty; return q; });
   return dashPage({title: 'Dasbor Gudang', sub: 'Ketersediaan stok, ketepatan stok opname, dan barang masuk.', alerts,
-    kpis: [['Nilai persediaan', rp(value), '', `${goods.length} jenis barang`], ['Stok habis / menipis', `${out.length} / ${low.length}`, out.length ? 'out' : ''], ['Akurasi opname', counted ? pct(match / counted * 100) : '—', '', counted ? `${match} dari ${counted} hitungan cocok, 90 hari` : 'Belum ada opname'],
-      ['Cakupan opname', goods.length ? pct(covered / goods.length * 100) : '—', '', `${covered} dari ${goods.length} barang, 30 hari`], ['Selisih opname tahun ini', rp(-shrink), shrink ? 'out' : '', 'Nilai kekurangan barang'], ['Perputaran stok', turn ? num1(turn) + '×' : '—', '', turn ? `Sekitar ${Math.round(365 / turn)} hari tersimpan` : 'HPP 12 bulan ÷ nilai stok']],
+    kpis: DLG.whKpis({value, goods, out, low, counted, match, covered, shrink, turn}),
     chart: trend('Barang masuk dan keluar 6 bulan', [{name: 'Masuk', vals: moved('purchase')}, {name: 'Keluar', vals: moved('sale')}], fmtQty),
     side: panel('Stok barang', stockRows, 'Belum ada barang.'),
     panels: [panel('Riwayat stok opname', sorted(state.adjusts).slice(0, 6).map(a => tr(fmtDate(a.date), `${a.lines.length} barang, ${a.lines.filter(l => l.diff).length} selisih`, rp(M().stock.adj.get(a.id) || 0))), 'Belum ada stok opname.'),

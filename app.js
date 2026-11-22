@@ -578,137 +578,177 @@ async function resolveConflict() {
 const hasBooks = s => !!(s.tx.length || s.debts.length || s.accounts.some(a => a.opening) || s.items.length || s.vendors.length || s.employees.length);
 const hasData = s => !!(hasBooks(s) || s.audit.length || s.company.name || s.company.logo);
 
-function mergeStates(A, L) {
-  const stats = {tx: 0, debts: 0, accounts: 0, categories: 0, renumbered: 0, closed: 0, items: 0, vendors: 0, employees: 0, trades: 0, payrolls: 0};
+// Langkah penggabungan (urutan sama dengan sebelumnya; tiap langkah memakai konteks bersama c)
+const MERGE = {
+  norm: s => String(s).trim().toLowerCase(),
+  remap: (m, id) => m.get(id) ?? id,
+  remapOpt: (m, id) => (id ? m.get(id) ?? id : null),
+  lines: (m, lines) => lines.map(l => ({...l, itemId: m.get(l.itemId) ?? l.itemId})),
+  // Akhiran -P1, -P2, ... pertama yang belum dipakai
+  suffix(base, taken) { let n = 1; while (taken(`${base}-P${n}`)) n++; return `${base}-P${n}`; },
+  count(c, date) { if (c.closed(date)) c.stats.closed++; },
+  // Catatan L yang id-nya belum ada di S[col] diproses fn (himpunan id diambil sekali, sebelum perulangan)
+  each(c, col, fn) { const ids = new Set(c.S[col].map(x => x.id)); for (const x of c.L[col]) if (!ids.has(x.id)) fn(x); },
+  audit(S, from) {
+    const seen = new Set(S.audit.map(auditKey));
+    from.forEach(a => { if (!seen.has(auditKey(a))) S.audit.push(a); });
+    S.audit.sort((a, b) => a.ts.localeCompare(b.ts));
+  },
   // Akun server belum berisi pembukuan: seluruh data perangkat dipakai apa adanya
-  if (!hasBooks(A)) {
+  fresh(A, L, stats) {
     const S = structuredClone(L);
     S.security = A.security;
     for (const k of Object.keys(PROFILE)) if (A.company[k] && !S.company[k]) S.company[k] = A.company[k];
-    const seen = new Set(S.audit.map(auditKey));
-    A.audit.forEach(a => { if (!seen.has(auditKey(a))) S.audit.push(a); });
-    S.audit.sort((a, b) => a.ts.localeCompare(b.ts));
+    MERGE.audit(S, A.audit);
     stats.tx = L.tx.length; stats.debts = L.debts.length;
     return {merged: S, stats};
-  }
-  const S = structuredClone(A), norm = s => String(s).trim().toLowerCase();
-  const closed = date => !!S.lockedUntil && date <= S.lockedUntil;
-  const usedCats = new Set([...L.tx.map(t => t.categoryId), ...L.debts.map(d => d.categoryId)]);
-  const catMap = new Map(), accMap = new Map();
-
-  for (const c of L.categories) {
-    const same = S.categories.find(x => x.id === c.id)
-      || S.categories.find(x => x.type === c.type && x.code === c.code && norm(x.name) === norm(c.name));
-    if (same) catMap.set(c.id, same.id);
-    else if (usedCats.has(c.id)) { S.categories.push({...c}); catMap.set(c.id, c.id); stats.categories++; }
-  }
-  for (const a of L.accounts) {
+  },
+  categories({S, L, stats, catMap}) {
+    const norm = MERGE.norm, usedCats = new Set([...L.tx.map(t => t.categoryId), ...L.debts.map(d => d.categoryId)]);
+    for (const c of L.categories) {
+      const same = S.categories.find(x => x.id === c.id)
+        || S.categories.find(x => x.type === c.type && x.code === c.code && norm(x.name) === norm(c.name));
+      if (same) catMap.set(c.id, same.id);
+      else if (usedCats.has(c.id)) { S.categories.push({...c}); catMap.set(c.id, c.id); stats.categories++; }
+    }
+  },
+  adoptOpening({S, stats}, same, a) {
+    if (!same.opening && a.opening) { same.opening = a.opening; if (S.lockedUntil) stats.closed++; }
+  },
+  account(c, a) {
+    const {S, L, stats, accMap} = c, norm = MERGE.norm;
     const used = a.opening || L.tx.some(t => t.accountId === a.id || t.toAccountId === a.id);
-    if (!used) continue;
+    if (!used) return;
     const copyId = ('lokal-' + a.id).slice(0, 40);
     const copy = S.accounts.find(x => x.id === copyId);
-    if (copy) { accMap.set(a.id, copy.id); continue; }
+    if (copy) { accMap.set(a.id, copy.id); return; }
     const same = S.accounts.find(x => x.code === a.code && norm(x.name) === norm(a.name));
     if (same && (same.opening === a.opening || !a.opening || !same.opening)) {
-      if (!same.opening && a.opening) { same.opening = a.opening; if (S.lockedUntil) stats.closed++; }
+      MERGE.adoptOpening(c, same, a);
       accMap.set(a.id, same.id);
     } else {
       // Saldo awal berbeda: dibuat akun terpisah agar tidak ada saldo yang hilang atau tertimpa
       S.accounts.push({...a, id: copyId, name: `${a.name} (dari perangkat)`.slice(0, 120)});
       accMap.set(a.id, copyId); stats.accounts++;
     }
-  }
-  const ids = new Set(S.tx.map(t => t.id)), refs = new Set(S.tx.map(t => t.ref).filter(Boolean));
-  for (const t of L.tx) {
-    if (ids.has(t.id)) continue;
-    const x = {...t, accountId: accMap.get(t.accountId) ?? t.accountId,
-      toAccountId: t.toAccountId ? accMap.get(t.toAccountId) ?? t.toAccountId : null,
-      categoryId: t.categoryId ? catMap.get(t.categoryId) ?? t.categoryId : null};
-    if (x.ref && refs.has(x.ref)) {
-      let n = 1; const base = x.ref.slice(0, 35);
-      while (refs.has(`${base}-P${n}`)) n++;
-      x.ref = `${base}-P${n}`; stats.renumbered++;
-    }
+  },
+  tx(c, t, refs) {
+    const {S, stats, accMap, catMap} = c;
+    const x = {...t, accountId: MERGE.remap(accMap, t.accountId), toAccountId: MERGE.remapOpt(accMap, t.toAccountId),
+      categoryId: MERGE.remapOpt(catMap, t.categoryId)};
+    if (x.ref && refs.has(x.ref)) { x.ref = MERGE.suffix(x.ref.slice(0, 35), r => refs.has(r)); stats.renumbered++; }
     if (x.ref) refs.add(x.ref);
-    if (closed(x.date)) stats.closed++;
+    MERGE.count(c, x.date);
     S.tx.push(x); stats.tx++;
-  }
-  const debtIds = new Set(S.debts.map(d => d.id));
-  for (const d of L.debts) {
-    if (debtIds.has(d.id)) continue;
-    if (closed(d.date)) stats.closed++;
-    S.debts.push({...d, categoryId: catMap.get(d.categoryId) ?? d.categoryId}); stats.debts++;
-  }
+  },
+  txs(c) {
+    const refs = new Set(c.S.tx.map(t => t.ref).filter(Boolean));
+    MERGE.each(c, 'tx', t => MERGE.tx(c, t, refs));
+  },
+  debts(c) {
+    MERGE.each(c, 'debts', d => {
+      MERGE.count(c, d.date);
+      c.S.debts.push({...d, categoryId: MERGE.remap(c.catMap, d.categoryId)}); c.stats.debts++;
+    });
+  },
+  sameStock: (same, i) => !i.openQty || !same.openQty || (same.openQty === i.openQty && same.openCost === i.openCost),
+  adoptStock({S, stats}, same, i) {
+    if (!same.openQty && i.openQty) { same.openQty = i.openQty; same.openCost = i.openCost; if (S.lockedUntil) stats.closed++; }
+  },
   // Barang, vendor, dan karyawan yang sama dipersatukan; stok awal yang berbeda dibuat terpisah agar tidak tertimpa
-  const itemMap = new Map(), venMap = new Map(), empMap = new Map();
-  const noEmployees = !S.employees.length, noTrades = !S.trades.length;
-  for (const i of L.items) {
+  item(c, i) {
+    const {S, stats, itemMap} = c, norm = MERGE.norm;
     const copyId = ('lokal-' + i.id).slice(0, 40), copy = S.items.find(x => x.id === copyId);
-    if (copy) { itemMap.set(i.id, copy.id); continue; }
+    if (copy) { itemMap.set(i.id, copy.id); return; }
     const same = S.items.find(x => x.id === i.id) || S.items.find(x => x.kind === i.kind && norm(x.name) === norm(i.name));
-    if (same && (!i.openQty || !same.openQty || (same.openQty === i.openQty && same.openCost === i.openCost))) {
-      if (!same.openQty && i.openQty) { same.openQty = i.openQty; same.openCost = i.openCost; if (S.lockedUntil) stats.closed++; }
+    if (same && MERGE.sameStock(same, i)) {
+      MERGE.adoptStock(c, same, i);
       itemMap.set(i.id, same.id);
     } else if (same) {
       S.items.push({...i, id: copyId, name: `${i.name} (dari perangkat)`.slice(0, 120)});
       itemMap.set(i.id, copyId); stats.items++;
     } else { S.items.push({...i}); stats.items++; }
-  }
-  for (const v of L.vendors) {
-    const same = S.vendors.find(x => x.id === v.id) || S.vendors.find(x => norm(x.name) === norm(v.name));
-    if (same) venMap.set(v.id, same.id); else { S.vendors.push({...v}); stats.vendors++; }
-  }
-  for (const e of L.employees) {
-    const same = S.employees.find(x => x.id === e.id) || S.employees.find(x => e.nik ? x.nik === e.nik : norm(x.name) === norm(e.name));
-    if (same) empMap.set(e.id, same.id); else { S.employees.push({...e}); stats.employees++; }
-  }
-  if (noEmployees && L.employees.length) S.hr = {...L.hr};
-  if (noTrades && L.trades.length) S.tax = {...L.tax};
-  const tradeIds = new Set(S.trades.map(t => t.id));
-  for (const t of L.trades) {
-    if (tradeIds.has(t.id)) continue;
+  },
+  vendors({S, L, stats, venMap}) {
+    const norm = MERGE.norm;
+    for (const v of L.vendors) {
+      const same = S.vendors.find(x => x.id === v.id) || S.vendors.find(x => norm(x.name) === norm(v.name));
+      if (same) venMap.set(v.id, same.id); else { S.vendors.push({...v}); stats.vendors++; }
+    }
+  },
+  employees({S, L, stats, empMap}) {
+    const norm = MERGE.norm;
+    for (const e of L.employees) {
+      const same = S.employees.find(x => x.id === e.id) || S.employees.find(x => e.nik ? x.nik === e.nik : norm(x.name) === norm(e.name));
+      if (same) empMap.set(e.id, same.id); else { S.employees.push({...e}); stats.employees++; }
+    }
+  },
+  trade(c, t) {
+    const {S, L, stats} = c;
     const linked = L.tx.find(x => x.tradeId === t.id);
     let ref = (linked ? S.tx.find(x => x.id === linked.id)?.ref : null) || t.ref;
     if (S.trades.some(x => x.ref === ref)) {
-      let n = 1; const base = ref.slice(0, 35);
-      while (S.trades.some(x => x.ref === `${base}-P${n}`)) n++;
-      ref = `${base}-P${n}`; stats.renumbered++;
+      ref = MERGE.suffix(ref.slice(0, 35), r => S.trades.some(x => x.ref === r)); stats.renumbered++;
       S.debts.forEach(d => { if (d.tradeId === t.id) d.ref = ref; });
     }
-    if (closed(t.date)) stats.closed++;
-    S.trades.push({...t, ref, vendorId: t.vendorId ? venMap.get(t.vendorId) ?? t.vendorId : null,
-      accountId: t.accountId ? accMap.get(t.accountId) ?? t.accountId : null,
-      lines: t.lines.map(l => ({...l, itemId: itemMap.get(l.itemId) ?? l.itemId}))});
+    MERGE.count(c, t.date);
+    S.trades.push({...t, ref, vendorId: MERGE.remapOpt(c.venMap, t.vendorId), accountId: MERGE.remapOpt(c.accMap, t.accountId),
+      lines: MERGE.lines(c.itemMap, t.lines)});
     stats.trades++;
-  }
-  const retIds = new Set(S.returns.map(r => r.id)), adjIds = new Set(S.adjusts.map(x => x.id));
-  for (const r of L.returns) {
-    if (retIds.has(r.id)) continue;
-    if (closed(r.date)) stats.closed++;
-    S.returns.push({...r, accountId: r.accountId ? accMap.get(r.accountId) ?? r.accountId : null, lines: r.lines.map(l => ({...l, itemId: itemMap.get(l.itemId) ?? l.itemId}))});
-    stats.trades++;
-  }
-  for (const x of L.adjusts) {
-    if (adjIds.has(x.id)) continue;
-    if (closed(x.date)) stats.closed++;
-    S.adjusts.push({...x, lines: x.lines.map(l => ({...l, itemId: itemMap.get(l.itemId) ?? l.itemId}))});
-    stats.trades++;
-  }
-  const payIds = new Set(S.payrolls.map(p => p.id));
-  for (const p of L.payrolls) {
-    if (payIds.has(p.id)) continue;
+  },
+  stockDocs(c) {
+    const {S, stats, accMap, itemMap} = c;
+    const retIds = new Set(S.returns.map(r => r.id)), adjIds = new Set(S.adjusts.map(x => x.id));
+    for (const r of c.L.returns) {
+      if (retIds.has(r.id)) continue;
+      MERGE.count(c, r.date);
+      S.returns.push({...r, accountId: MERGE.remapOpt(accMap, r.accountId), lines: MERGE.lines(itemMap, r.lines)});
+      stats.trades++;
+    }
+    for (const x of c.L.adjusts) {
+      if (adjIds.has(x.id)) continue;
+      MERGE.count(c, x.date);
+      S.adjusts.push({...x, lines: MERGE.lines(itemMap, x.lines)});
+      stats.trades++;
+    }
+  },
+  payroll(c, p) {
+    const {S, L, empMap} = c;
     const linked = L.tx.find(x => x.payrollId === p.id), ref = linked ? S.tx.find(x => x.id === linked.id)?.ref : null;
-    if (closed(p.date)) stats.closed++;
-    S.payrolls.push({...p, ref: ref || p.ref, accountId: accMap.get(p.accountId) ?? p.accountId,
+    MERGE.count(c, p.date);
+    S.payrolls.push({...p, ref: ref || p.ref, accountId: MERGE.remap(c.accMap, p.accountId),
       lines: p.lines.map(l => ({...l, empId: empMap.get(l.empId) ?? l.empId}))});
-    stats.payrolls++;
-  }
+    c.stats.payrolls++;
+  },
+  COMPANY_KEYS: ['name', 'tagline', 'logo', 'address', 'npwp', 'nib', 'phone', 'email', 'preparedName', 'checkedName', 'taxYear', 'bankInfo', 'invoiceNote'],
+  company(S, L) {
+    for (const k of MERGE.COMPANY_KEYS) if (!S.company[k] && L.company[k]) S.company[k] = L.company[k];
+  },
+};
+
+function mergeStates(A, L) {
+  const stats = {tx: 0, debts: 0, accounts: 0, categories: 0, renumbered: 0, closed: 0, items: 0, vendors: 0, employees: 0, trades: 0, payrolls: 0};
+  if (!hasBooks(A)) return MERGE.fresh(A, L, stats);
+  const S = structuredClone(A);
+  const c = {S, L, stats, closed: date => !!S.lockedUntil && date <= S.lockedUntil,
+    catMap: new Map(), accMap: new Map(), itemMap: new Map(), venMap: new Map(), empMap: new Map()};
+  MERGE.categories(c);
+  L.accounts.forEach(a => MERGE.account(c, a));
+  MERGE.txs(c);
+  MERGE.debts(c);
+  const noEmployees = !S.employees.length, noTrades = !S.trades.length;
+  L.items.forEach(i => MERGE.item(c, i));
+  MERGE.vendors(c);
+  MERGE.employees(c);
+  if (noEmployees && L.employees.length) S.hr = {...L.hr};
+  if (noTrades && L.trades.length) S.tax = {...L.tax};
+  MERGE.each(c, 'trades', t => MERGE.trade(c, t));
+  MERGE.stockDocs(c);
+  MERGE.each(c, 'payrolls', p => MERGE.payroll(c, p));
+  const {itemMap, venMap, empMap, accMap, catMap} = c;
   mergeErp(S, L, {itemMap, venMap, empMap, accMap, catMap});
-  for (const k of ['name', 'tagline', 'logo', 'address', 'npwp', 'nib', 'phone', 'email', 'preparedName', 'checkedName', 'taxYear', 'bankInfo', 'invoiceNote'])
-    if (!S.company[k] && L.company[k]) S.company[k] = L.company[k];
-  const seen = new Set(S.audit.map(auditKey));
-  L.audit.forEach(a => { if (!seen.has(auditKey(a))) S.audit.push(a); });
-  S.audit.sort((a, b) => a.ts.localeCompare(b.ts));
+  MERGE.company(S, L);
+  MERGE.audit(S, L.audit);
   return {merged: S, stats};
 }
 const auditKey = a => [a.ts, a.id, a.act, a.info].join('|');
@@ -721,26 +761,25 @@ function finishLocalMerge() {
   mergeNote = '';
   renderAll();
 }
-async function mergeLocalData() {
-  if (mergeBusy || !cloudUser || !cloudReachable || !state || company) return;
-  const raw = localStorage.getItem(KEY);
-  if (!raw) return;
-  mergeBusy = true; mergeAgain = false;
-  try {
-    let d = JSON.parse(raw), localVault = null;
-    if (isEnvelope(d)) {
-      const env = d, salt = fromB64(env.salt), iter = envIter(env);
-      for (;;) {
-        const pw = await askPassword({title: 'Kata sandi data di perangkat ini',
-          hint: 'Data tanpa akun di perangkat ini terenkripsi. Masukkan kata sandinya agar bisa digabung ke akun Anda. Bila dibatalkan, data tetap aman dan bisa digabung nanti.'});
-        if (pw === null) return;
-        try { const key = await deriveKey(pw, salt, iter); d = await unseal(key, env); localVault = {key, salt, iter}; break; }
-        catch { toast('Kata sandi salah'); }
-      }
+// Penggabungan siap: ada akun, server terjangkau, data sudah dimuat, bukan perusahaan bersama, dan belum berjalan
+const mergeReady = () => !(mergeBusy || !cloudUser || !cloudReachable || !state || company);
+Object.assign(MERGE, {
+  // Data tanpa akun terenkripsi: kata sandi diminta sampai benar; null bila dibatalkan
+  async unsealLocal(env) {
+    const salt = fromB64(env.salt), iter = envIter(env);
+    for (;;) {
+      const pw = await askPassword({title: 'Kata sandi data di perangkat ini',
+        hint: 'Data tanpa akun di perangkat ini terenkripsi. Masukkan kata sandinya agar bisa digabung ke akun Anda. Bila dibatalkan, data tetap aman dan bisa digabung nanti.'});
+      if (pw === null) return null;
+      try { const key = await deriveKey(pw, salt, iter); return {d: await unseal(key, env), localVault: {key, salt, iter}}; }
+      catch { toast('Kata sandi salah'); }
     }
-    const L = sanitizeState(d);
-    fillLr(L);
-    if (!hasData(L)) return clearLocalStore();
+  },
+  async readLocal(raw) {
+    const d = JSON.parse(raw);
+    return isEnvelope(d) ? MERGE.unsealLocal(d) : {d, localVault: null};
+  },
+  apply(L, localVault) {
     const {merged, stats} = mergeStates(state, L);
     state = merged; state.version = DATA_VERSION; ensureCats(state);
     // Data yang tadinya terenkripsi tidak boleh terkirim ke server tanpa enkripsi
@@ -751,6 +790,20 @@ async function mergeLocalData() {
     renderAll();
     mergeNote = stats.renumbered || stats.closed || stats.accounts
       ? `Periksa: ${stats.renumbered} no. bukti diberi akhiran -P, ${stats.accounts} akun kas/bank terpisah, ${stats.closed} data masuk periode tertutup (lihat Jejak Audit).` : '';
+  },
+});
+async function mergeLocalData() {
+  if (!mergeReady()) return;
+  const raw = localStorage.getItem(KEY);
+  if (!raw) return;
+  mergeBusy = true; mergeAgain = false;
+  try {
+    const got = await MERGE.readLocal(raw);
+    if (!got) return;
+    const L = sanitizeState(got.d);
+    fillLr(L);
+    if (!hasData(L)) return clearLocalStore();
+    MERGE.apply(L, got.localVault);
     await persist();
     await pushNow();
   } catch {
@@ -764,17 +817,31 @@ async function mergeLocalData() {
 }
 
 // Perubahan dari perangkat lain (data yang lebih baru di server)
+const REMOTE = {
+  SKIP: Symbol('lewati'), RELOAD: Symbol('muat-ulang'),
+  stale: meta => !state || dirty || meta.deviceId === deviceId || !(meta.updatedAt > readMeta().updatedAt),
+  async pull(force) {
+    let r; try { r = await Cloud.pull(); } catch { return null; }
+    return !r || (!force && dirty) ? null : r;
+  },
+  // Isi server -> data polos; RELOAD bila halaman harus dimuat ulang, SKIP bila tidak terbaca
+  async open(payload) {
+    let d; try { d = JSON.parse(payload); } catch { return REMOTE.SKIP; }
+    if (isEnvelope(d)) {
+      if (!vault) return REMOTE.RELOAD;
+      try { d = await unseal(vault.key, d); } catch { return REMOTE.RELOAD; } // kata sandi diganti di perangkat lain
+    } else vault = null;
+    return +d?.version > DATA_VERSION ? REMOTE.RELOAD : d; // perangkat lain memakai versi aplikasi lebih baru
+  },
+};
 async function applyRemote(meta, force = false) {
-  if (!force && (!state || dirty || meta.deviceId === deviceId || !(meta.updatedAt > readMeta().updatedAt))) return;
-  let r; try { r = await Cloud.pull(); } catch { return; }
-  if (!r || (!force && dirty)) return;
+  if (!force && REMOTE.stale(meta)) return;
+  const r = await REMOTE.pull(force);
+  if (!r) return;
   localStorage.setItem(storeKey, r.payload); writeMeta(r.updatedAt); syncBase = r.updatedAt;
-  let d; try { d = JSON.parse(r.payload); } catch { return; }
-  if (isEnvelope(d)) {
-    if (!vault) return location.reload();
-    try { d = await unseal(vault.key, d); } catch { return location.reload(); } // kata sandi diganti di perangkat lain
-  } else vault = null;
-  if (+d?.version > DATA_VERSION) return location.reload(); // perangkat lain memakai versi aplikasi lebih baru
+  const d = await REMOTE.open(r.payload);
+  if (d === REMOTE.SKIP) return;
+  if (d === REMOTE.RELOAD) return location.reload();
   try { state = sanitizeState(d); } catch { return; }
   migrate();
   document.querySelectorAll('dialog[open]').forEach(x => x.close());
@@ -1443,36 +1510,90 @@ $('txCat').onchange = showPriveHint;
 $('txRef').oninput = () => { $('txRef').dataset.auto = ''; };
 moneyInput($('txAmount'));
 
+// Bagian dialog transaksi (urutan pengisian sama dengan sebelumnya)
+const TXF = {
+  linkOf: e => e && (e.tradeId || e.payrollId || e.returnId || e.kasbonId),
+  head(t) {
+    $('txDate').value = t.date;
+    $('txRef').dataset.auto = editing ? '' : '1';
+    $('txRef').value = t.ref || '';
+    if (t.categoryId) { fillSelect($('txCat'), state.categories.filter(c => c.type === t.type)); $('txCat').value = t.categoryId; }
+    setTxType(t.type);
+    if (t.categoryId) $('txCat').value = t.categoryId;
+  },
+  linkText(debt, linked, locked) {
+    const why = linked ? `Transaksi ini dibuat otomatis dari menu ${editing.payrollId || editing.kasbonId ? 'Karyawan' : 'Jual/Beli'}; ubah atau hapus dari sana.` : locked ? lockMsg() : '';
+    return [why, debt ? `Pembayaran ${KIND_LABEL[debt.kind].toLowerCase()} — ${debt.party}${debt.ref ? ' · ' + debt.ref : ''}` : ''].filter(Boolean).join(' ');
+  },
+  link(debt, linked, locked) {
+    $('txLink').style.display = debt || locked ? '' : 'none';
+    $('txLink').textContent = TXF.linkText(debt, linked, locked);
+    document.querySelectorAll('#txTypeSeg button').forEach(b => b.disabled = !!debt || locked);
+  },
+  body(t) {
+    $('txAmount').value = t.amount ? t.amount.toLocaleString('id-ID') : '';
+    $('txDesc').value = t.desc || '';
+    fillSelect($('txCenter'), state.centers, 'Tanpa pusat biaya');
+    $('txCenterWrap').style.display = state.centers.length ? '' : 'none';
+    $('txCenter').value = t.centerId || '';
+    if (t.accountId) $('txAcc').value = t.accountId;
+    if (t.toAccountId) $('txTo').value = t.toAccountId;
+    else if (state.accounts[1]) $('txTo').value = state.accounts[1].id;
+  },
+  lock(locked) {
+    $('txForm').querySelectorAll('input, select, textarea').forEach(x => x.disabled = locked);
+    $('btnSaveTx').style.display = locked ? 'none' : '';
+    $('btnDeleteTx').style.display = editing && !locked ? '' : 'none';
+    $('btnPrintTx').style.display = editing ? '' : 'none';
+  },
+  // Pesan galat isian transaksi, atau '' bila sah (urutan = urutan pesan yang tampil)
+  baseError(amount, date) {
+    if (editing && (isLocked(editing.date) || TXF.linkOf(editing))) return lockMsg();
+    if (!DATE_RE.test(date)) return 'Isi tanggal transaksi';
+    if (isLocked(date)) return lockMsg();
+    if (amount <= 0) return 'Jumlah harus lebih dari 0';
+    if (!state.accounts.length) return 'Tambahkan akun dulu di menu Atur';
+    return '';
+  },
+  kindError(ref) {
+    if (txType === 'transfer' && $('txAcc').value === $('txTo').value) return 'Akun asal dan tujuan harus berbeda';
+    if (txType !== 'transfer' && !$('txCat').value) return 'Pilih kategori';
+    if (!ref) return 'No. bukti wajib diisi (dasar penelusuran audit)';
+    if (state.tx.some(t => t !== editing && t.ref === ref)) return `No. bukti ${ref} sudah dipakai transaksi lain`;
+    return '';
+  },
+  data: (date, ref, amount) => ({
+    type: txType, date, ref, amount,
+    accountId: $('txAcc').value, desc: $('txDesc').value.trim().slice(0, 500),
+    categoryId: txType === 'transfer' ? null : $('txCat').value,
+    toAccountId: txType === 'transfer' ? $('txTo').value : null,
+    centerId: $('txCenter').value || undefined,
+  }),
+  store(data) {
+    if (editing) {
+      const before = txSummary(editing);
+      Object.assign(editing, data);
+      log('ubah', 'transaksi', editing.id, `${before} ⇒ ${txSummary(editing)}`);
+    } else {
+      const t = {id: uid(), created: Date.now(), ...data};
+      state.tx.push(t);
+      log('tambah', 'transaksi', t.id, txSummary(t));
+    }
+  },
+};
 function openTx(id) {
   editing = id ? state.tx.find(t => t.id === id) : null;
   fillSelect($('txAcc'), state.accounts);
   fillSelect($('txTo'), state.accounts);
   const t = editing || {type: txType === 'transfer' ? 'in' : txType, date: today()};
-  $('txDate').value = t.date;
-  $('txRef').dataset.auto = editing ? '' : '1';
-  $('txRef').value = t.ref || '';
-  if (t.categoryId) { fillSelect($('txCat'), state.categories.filter(c => c.type === t.type)); $('txCat').value = t.categoryId; }
-  setTxType(t.type);
-  if (t.categoryId) $('txCat').value = t.categoryId;
+  TXF.head(t);
   const debt = editing?.debtId && state.debts.find(d => d.id === editing.debtId);
-  const linked = editing && (editing.tradeId || editing.payrollId || editing.returnId || editing.kasbonId);
+  const linked = TXF.linkOf(editing);
   const locked = editing && (isLocked(editing.date) || !!linked);
-  $('txLink').style.display = debt || locked ? '' : 'none';
-  $('txLink').textContent = [linked ? `Transaksi ini dibuat otomatis dari menu ${editing.payrollId || editing.kasbonId ? 'Karyawan' : 'Jual/Beli'}; ubah atau hapus dari sana.` : locked ? lockMsg() : '', debt ? `Pembayaran ${KIND_LABEL[debt.kind].toLowerCase()} — ${debt.party}${debt.ref ? ' · ' + debt.ref : ''}` : ''].filter(Boolean).join(' ');
-  document.querySelectorAll('#txTypeSeg button').forEach(b => b.disabled = !!debt || locked);
+  TXF.link(debt, linked, locked);
   $('txDialogTitle').textContent = editing ? (locked ? 'Detail Transaksi' : 'Ubah Transaksi') : 'Transaksi Baru';
-  $('txAmount').value = t.amount ? t.amount.toLocaleString('id-ID') : '';
-  $('txDesc').value = t.desc || '';
-  fillSelect($('txCenter'), state.centers, 'Tanpa pusat biaya');
-  $('txCenterWrap').style.display = state.centers.length ? '' : 'none';
-  $('txCenter').value = t.centerId || '';
-  if (t.accountId) $('txAcc').value = t.accountId;
-  if (t.toAccountId) $('txTo').value = t.toAccountId;
-  else if (state.accounts[1]) $('txTo').value = state.accounts[1].id;
-  $('txForm').querySelectorAll('input, select, textarea').forEach(x => x.disabled = locked);
-  $('btnSaveTx').style.display = locked ? 'none' : '';
-  $('btnDeleteTx').style.display = editing && !locked ? '' : 'none';
-  $('btnPrintTx').style.display = editing ? '' : 'none';
+  TXF.body(t);
+  TXF.lock(locked);
   showPriveHint();
   $('txDialog').showModal();
 }
@@ -1568,34 +1689,13 @@ $('btnDeleteTx').onclick = () => {
 $('txForm').onsubmit = e => {
   const amount = parseNum($('txAmount').value), date = $('txDate').value;
   const fail = msg => { e.preventDefault(); toast(msg); };
-  if (editing && (isLocked(editing.date) || editing.tradeId || editing.payrollId || editing.returnId || editing.kasbonId)) return fail(lockMsg());
-  if (!DATE_RE.test(date)) return fail('Isi tanggal transaksi');
-  if (isLocked(date)) return fail(lockMsg());
-  if (amount <= 0) return fail('Jumlah harus lebih dari 0');
-  if (!state.accounts.length) return fail('Tambahkan akun dulu di menu Atur');
-  if (txType === 'transfer' && $('txAcc').value === $('txTo').value) return fail('Akun asal dan tujuan harus berbeda');
-  if (txType !== 'transfer' && !$('txCat').value) return fail('Pilih kategori');
   const ref = $('txRef').value.trim().slice(0, 40);
-  if (!ref) return fail('No. bukti wajib diisi (dasar penelusuran audit)');
-  if (state.tx.some(t => t !== editing && t.ref === ref)) return fail(`No. bukti ${ref} sudah dipakai transaksi lain`);
+  const err = TXF.baseError(amount, date) || TXF.kindError(ref);
+  if (err) return fail(err);
   const debt = editing?.debtId && state.debts.find(d => d.id === editing.debtId);
   if (debt && amount > remainOf(debt) + editing.amount) return fail('Jumlah melebihi sisa ' + rp(remainOf(debt) + editing.amount));
-  const data = {
-    type: txType, date, ref, amount,
-    accountId: $('txAcc').value, desc: $('txDesc').value.trim().slice(0, 500),
-    categoryId: txType === 'transfer' ? null : $('txCat').value,
-    toAccountId: txType === 'transfer' ? $('txTo').value : null,
-    centerId: $('txCenter').value || undefined,
-  };
-  if (editing) {
-    const before = txSummary(editing);
-    Object.assign(editing, data);
-    log('ubah', 'transaksi', editing.id, `${before} ⇒ ${txSummary(editing)}`);
-  } else {
-    const t = {id: uid(), created: Date.now(), ...data};
-    state.tx.push(t);
-    log('tambah', 'transaksi', t.id, txSummary(t));
-  }
+  const data = TXF.data(date, ref, amount);
+  TXF.store(data);
   save(); toast(editing ? 'Transaksi diperbarui' : 'Transaksi tersimpan · ' + data.ref);
 };
 
@@ -1693,6 +1793,29 @@ function setDebtKind(k) {
 document.querySelectorAll('#debtKindSeg button').forEach(b => b.onclick = () => setDebtKind(b.dataset.k));
 moneyInput($('dAmount'));
 
+// Bagian dialog (piutang/utang, jual/beli, karyawan, akun, laporan): fungsi kecil per bagian, urutan pengisian tetap
+const DLG = {
+  debtFields(d) {
+    $('dParty').value = d.party || '';
+    $('dRef').value = d.ref || '';
+    $('dDate').value = d.date;
+    $('dDue').value = d.due || '';
+    $('dAmount').value = d.amount ? d.amount.toLocaleString('id-ID') : '';
+    $('dDesc').value = d.desc || '';
+    if (d.categoryId) $('dCat').value = d.categoryId;
+  },
+  debtHistory(pays, locked, fromTrade) {
+    return frag(locked ? el('div', {class: 'notice'}, fromTrade ? 'Data ini dibuat otomatis dari menu Jual/Beli; ubah atau hapus dari sana.' : lockMsg()) : null, !editingDebt ? null : [el('h3', {style: 'font-size:13px;margin:0 0 6px'}, 'Riwayat pembayaran'), pays.length
+      ? el('table', null, el('tbody', null, pays.map(t => el('tr', null, el('td', null, fmtDate(t.date)), el('td', null, t.ref), el('td', {class: 'num'}, rp(t.amount)),
+          el('td', {class: 'num'}, el('button', {type: 'button', class: 'btn sm', 'data-act': 'editPayment', 'data-id': t.id}, 'Buka')))),
+          el('tr', null, el('td', {colspan: 2}, el('b', null, 'Sisa')), el('td', {class: 'num'}, el('b', null, rp(Math.max(0, remainOf(editingDebt))))), el('td'))))
+      : el('div', {class: 'muted'}, 'Belum ada pembayaran.')]);
+  },
+  debtButtons(locked) {
+    $('btnSaveDebt').style.display = locked ? 'none' : '';
+    $('btnDeleteDebt').style.display = editingDebt && !locked ? '' : 'none';
+  },
+};
 function openDebt(id) {
   editingDebt = id ? state.debts.find(d => d.id === id) : null;
   const d = editingDebt || {kind: debtKind, date: today()};
@@ -1703,22 +1826,11 @@ function openDebt(id) {
   // Jenis tidak boleh diganti setelah ada pembayaran (arah transaksinya sudah tercatat)
   document.querySelectorAll('#debtKindSeg button').forEach(b => b.disabled = pays.length > 0 || locked);
   $('debtTitle').textContent = editingDebt ? 'Detail ' + KIND_LABEL[d.kind] : 'Piutang / Utang Baru';
-  $('dParty').value = d.party || '';
-  $('dRef').value = d.ref || '';
-  $('dDate').value = d.date;
-  $('dDue').value = d.due || '';
-  $('dAmount').value = d.amount ? d.amount.toLocaleString('id-ID') : '';
-  $('dDesc').value = d.desc || '';
-  if (d.categoryId) $('dCat').value = d.categoryId;
+  DLG.debtFields(d);
   $('debtForm').querySelectorAll('.form-grid input, .form-grid select, .form-grid textarea').forEach(x => x.disabled = locked);
   $('partyList').replaceChildren(...[...new Set(state.debts.map(x => x.party))].map(p => el('option', {value: p})));
-  $('debtPayments').replaceChildren(frag(locked ? el('div', {class: 'notice'}, fromTrade ? 'Data ini dibuat otomatis dari menu Jual/Beli; ubah atau hapus dari sana.' : lockMsg()) : null, !editingDebt ? null : [el('h3', {style: 'font-size:13px;margin:0 0 6px'}, 'Riwayat pembayaran'), pays.length
-    ? el('table', null, el('tbody', null, pays.map(t => el('tr', null, el('td', null, fmtDate(t.date)), el('td', null, t.ref), el('td', {class: 'num'}, rp(t.amount)),
-        el('td', {class: 'num'}, el('button', {type: 'button', class: 'btn sm', 'data-act': 'editPayment', 'data-id': t.id}, 'Buka')))),
-        el('tr', null, el('td', {colspan: 2}, el('b', null, 'Sisa')), el('td', {class: 'num'}, el('b', null, rp(Math.max(0, remainOf(editingDebt))))), el('td'))))
-    : el('div', {class: 'muted'}, 'Belum ada pembayaran.')]));
-  $('btnSaveDebt').style.display = locked ? 'none' : '';
-  $('btnDeleteDebt').style.display = editingDebt && !locked ? '' : 'none';
+  $('debtPayments').replaceChildren(DLG.debtHistory(pays, locked, fromTrade));
+  DLG.debtButtons(locked);
   $('debtDialog').showModal();
 }
 $('btnAddDebt').onclick = () => openDebt();
@@ -1883,27 +1995,41 @@ function pphPaidFor(ym) {
   return state.tx.reduce((s, t) => t.type === 'out' && ids.has(t.categoryId) && t.date.startsWith(next) ? s + t.amount : s, 0);
 }
 
-function renderReport() {
-  fillSelect($('rAcc'), state.accounts);
-  const type = $('rType').value, from = cleanDate($('rFrom').value), to = cleanDate($('rTo').value);
-  $('rAccWrap').style.display = type === 'bk' ? '' : 'none';
-  $('rFromWrap').style.display = ['umur', 'neraca', 'ns', 'stok', 'sdm'].includes(type) ? 'none' : '';
-  const period = `Periode ${from ? fmtDate(from) : 'awal'} s.d. ${to ? fmtDate(to) : 'sekarang'}`;
-  const dayBefore = from ? new Date(new Date(from).getTime() - 864e5).toISOString().slice(0, 10) : null;
-  const inRangeTx = state.tx.filter(t => inRange(t.date, from, to));
-  let doc = null;
-
-  if (type === 'lr') {
-    doc = [kopEl('Laporan Laba Rugi', period), lrTableEl(lrData(from, to)), pMuted(`${basisNote()} Kategori tanpa centang L/R (modal, pinjaman, pembelian aset, prive) tidak dimasukkan.`), signEl()];
-  } else if (type === 'neraca') {
+// Laporan inti: satu fungsi per jenis (isi sama dengan cabang if/else sebelumnya)
+Object.assign(DLG, {
+  noAccount: Symbol('tanpa-akun'),
+  reportWraps(type) {
+    $('rAccWrap').style.display = type === 'bk' ? '' : 'none';
+    $('rFromWrap').style.display = ['umur', 'neraca', 'ns', 'stok', 'sdm'].includes(type) ? 'none' : '';
+  },
+  reportPeriod: (from, to) => `Periode ${from ? fmtDate(from) : 'awal'} s.d. ${to ? fmtDate(to) : 'sekarang'}`,
+  dayBefore: from => (from ? new Date(new Date(from).getTime() - 864e5).toISOString().slice(0, 10) : null),
+  extraReport: (type, from, to, period) => bizReport(type, from, to, period) || erpReport(type, from, to, period) || moreReport(type, from, to, period) || null,
+  pphMonth(ym, rate, last, ids) {
+    const bruto = lrData(ym + '-01', lastDayOf(ym)).ti;
+    const pph = last && +ym.slice(0, 4) > last ? 0 : Math.floor(bruto * rate);
+    const due = `${addMonths(ym, 1)}-15`;
+    const pays = state.tx.filter(t => t.type === 'out' && ids.has(t.categoryId) && t.date.startsWith(addMonths(ym, 1)));
+    const paid = pays.reduce((s, t) => s + t.amount, 0);
+    const st = !pph ? ['Nihil', ''] : paid >= pph ? ['Lunas', 'in'] : due < today() ? ['Kurang setor', 'out'] : ['Belum jatuh tempo', 'warn'];
+    return {ym, bruto, pph, due, paid, st, refs: pays.map(t => t.ref).join(', ')};
+  },
+});
+const CORE_REPORTS = {
+  lr({from, to, period}) {
+    return [kopEl('Laporan Laba Rugi', period), lrTableEl(lrData(from, to)), pMuted(`${basisNote()} Kategori tanpa centang L/R (modal, pinjaman, pembelian aset, prive) tidak dimasukkan.`), signEl()];
+  },
+  neraca({to}) {
     const N = neracaData(to);
-    doc = [kopEl('Laporan Posisi Keuangan (Neraca)', 'Per ' + fmtDate(N.asOf)), neracaTableEl(N), signEl()];
-  } else if (type === 'tahunan') {
+    return [kopEl('Laporan Posisi Keuangan (Neraca)', 'Per ' + fmtDate(N.asOf)), neracaTableEl(N), signEl()];
+  },
+  tahunan({from, to, period}) {
     const N = neracaData(to), L = lrData(from, to);
-    doc = [kopEl('Laporan Keuangan', period), el('h3', null, '1. Laporan Posisi Keuangan per ' + fmtDate(N.asOf)), neracaTableEl(N),
+    return [kopEl('Laporan Keuangan', period), el('h3', null, '1. Laporan Posisi Keuangan per ' + fmtDate(N.asOf)), neracaTableEl(N),
       el('h3', null, '2. Laporan Laba Rugi'), lrTableEl(L), notesEl(from || '', N.asOf, N, L),
       pMuted(`${state.company.entity === 'ptp' ? 'PT Perorangan wajib menyampaikan laporan keuangan tahunan kepada Menteri Hukum melalui AHU Online paling lambat 6 bulan setelah akhir periode akuntansi (PP 8/2021). ' : ''}Laporan ini juga dapat dilampirkan pada SPT Tahunan PPh.`), signEl()];
-  } else if (type === 'jurnal') {
+  },
+  jurnal({from, to, period}) {
     const list = M().journal.filter(e => e.date ? inRange(e.date, from, to) : !from);
     let td_ = 0;
     const rows = document.createDocumentFragment(); // hingga 6.000 baris: dirakit di luar dokumen
@@ -1918,11 +2044,12 @@ function renderReport() {
       const k = pCr.cloneNode(true); akun(k.children[2], e.cr); isi(k.children[5], rp(e.amt));
       rows.append(d, k);
     }
-    doc = [kopEl('Jurnal Umum', period), tbl(thead(th('Tanggal'), th('No. Bukti'), th('Akun'), th('Keterangan'), th('Debit', 1), th('Kredit', 1)), [...rows.childNodes],
+    return [kopEl('Jurnal Umum', period), tbl(thead(th('Tanggal'), th('No. Bukti'), th('Akun'), th('Keterangan'), th('Debit', 1), th('Kredit', 1)), [...rows.childNodes],
       el('tr', {class: 'total'}, el('td', {colspan: 4}, 'Total'), el('td', {class: 'num'}, rp(td_)), el('td', {class: 'num'}, rp(td_)))),
       list.length > 3000 ? el('p', {class: 'muted'}, 'Ditampilkan 3.000 jurnal pertama; persempit periode atau ekspor CSV.') : null,
       pMuted('Jurnal disusun otomatis dari transaksi kas, faktur piutang/utang, dan pelunasannya (pencatatan berpasangan).'), signEl()];
-  } else if (type === 'ns') {
+  },
+  ns({to}) {
     const asOf = to || today(), m = new Map();
     for (const e of M().journal) {
       if (e.date && e.date > asOf) continue;
@@ -1936,10 +2063,11 @@ function renderReport() {
     let sd = 0, sk = 0;
     const row = rowMaker(null, {class: 'num'}, {class: 'num'}, {class: 'num'}, {class: 'num'});
     const body = rows.map(r => { const s = r.d - r.k; if (s > 0) sd += s; else sk -= s; return row(accEl(r.acc), rp(r.d), rp(r.k), s > 0 ? rp(s) : '', s < 0 ? rp(-s) : ''); });
-    doc = [kopEl('Neraca Saldo', 'Per ' + fmtDate(asOf)), tbl(thead(th('Akun'), th('Mutasi debit', 1), th('Mutasi kredit', 1), th('Saldo debit', 1), th('Saldo kredit', 1)), body,
+    return [kopEl('Neraca Saldo', 'Per ' + fmtDate(asOf)), tbl(thead(th('Akun'), th('Mutasi debit', 1), th('Mutasi kredit', 1), th('Saldo debit', 1), th('Saldo kredit', 1)), body,
       el('tr', {class: 'total'}, el('td', {colspan: 3}, 'Total'), el('td', {class: 'num'}, rp(sd)), el('td', {class: 'num'}, rp(sk)))),
       el('p', {style: 'font-size:12px', class: sd === sk ? 'in' : 'out'}, sd === sk ? '✓ Total saldo debit = total saldo kredit.' : '⚠ Tidak seimbang.'), signEl()];
-  } else if (type === 'ak') {
+  },
+  ak({period, dayBefore, inRangeTx}) {
     const rows = state.accounts.map(a => {
       const open = dayBefore ? balance(a.id, dayBefore) : a.opening;
       let inn = 0, out = 0;
@@ -1947,13 +2075,14 @@ function renderReport() {
       return {a, open, inn, out, close: open + inn - out};
     });
     const tot = k => rows.reduce((s, r) => s + r[k], 0);
-    doc = [kopEl('Laporan Arus Kas per Akun', period), tbl(thead(th('Akun'), th('Saldo Awal', 1), th('Masuk', 1), th('Keluar', 1), th('Saldo Akhir', 1)),
+    return [kopEl('Laporan Arus Kas per Akun', period), tbl(thead(th('Akun'), th('Saldo Awal', 1), th('Masuk', 1), th('Keluar', 1), th('Saldo Akhir', 1)),
       rows.map(r => el('tr', null, el('td', null, accLabelEl(r.a)), el('td', {class: 'num'}, rp(r.open)), el('td', {class: 'num in'}, rp(r.inn)), el('td', {class: 'num out'}, rp(r.out)), el('td', {class: 'num'}, rp(r.close)))),
       el('tr', {class: 'total'}, el('td', null, 'Total'), el('td', {class: 'num'}, rp(tot('open'))), el('td', {class: 'num'}, rp(tot('inn'))), el('td', {class: 'num'}, rp(tot('out'))), el('td', {class: 'num'}, rp(tot('close'))))),
       pMuted('Mutasi antarakun tercatat masuk/keluar di masing-masing akun, sehingga totalnya saling meniadakan. Cocokkan saldo akhir dengan rekening koran setiap akhir bulan.'), signEl()];
-  } else if (type === 'bk') {
+  },
+  bk({period, dayBefore, inRangeTx}) {
     const accId = $('rAcc').value, a = state.accounts.find(x => x.id === accId);
-    if (!a) { $('reportOut').replaceChildren(el('div', {class: 'empty'}, 'Belum ada akun.')); return; }
+    if (!a) return DLG.noAccount;
     let run = dayBefore ? balance(accId, dayBefore) : a.opening;
     const list = inRangeTx.filter(t => effect(t, accId) !== 0).sort((x, y) => cmpText(x.date, y.date) || x.created - y.created);
     const first = el('tr', {class: 'sect'}, el('td', {colspan: 6}, 'Saldo awal'), el('td', {class: 'num'}, rp(run)));
@@ -1961,9 +2090,10 @@ function renderReport() {
     const body = list.map(t => { const e = effect(t, accId); run += e;
       const ket = t.desc || (t.type === 'transfer' ? `Mutasi ${accName(t.accountId)} → ${accName(t.toAccountId)}` : catName(t.categoryId));
       return row(fmtDate(t.date), t.ref, ket, catOf(t.categoryId)?.code || '', e > 0 ? rp(e) : '', e < 0 ? rp(-e) : '', rp(run)); });
-    doc = [kopEl('Buku Kas & Bank — ' + (a.code ? a.code + ' ' : '') + a.name, period), tbl(thead(th('Tanggal'), th('No. Bukti'), th('Uraian'), th('Kode'), th('Masuk', 1), th('Keluar', 1), th('Saldo', 1)), first, body,
+    return [kopEl('Buku Kas & Bank — ' + (a.code ? a.code + ' ' : '') + a.name, period), tbl(thead(th('Tanggal'), th('No. Bukti'), th('Uraian'), th('Kode'), th('Masuk', 1), th('Keluar', 1), th('Saldo', 1)), first, body,
       el('tr', {class: 'total'}, el('td', {colspan: 6}, 'Saldo akhir'), el('td', {class: 'num'}, rp(run)))), signEl()];
-  } else if (type === 'umur') {
+  },
+  umur({to}) {
     const asOf = to || today();
     const buckets = ['Belum jatuh tempo', '1–30 hari', '31–60 hari', '61–90 hari', '> 90 hari'];
     const bucketOf = d => {
@@ -1987,37 +2117,41 @@ function renderReport() {
           : el('tr', null, el('td', {colspan: 7, class: 'muted', style: 'padding-left:24px'}, 'Tidak ada saldo')),
         el('tr', {class: 'total'}, el('td', null, `Total ${KIND_LABEL[kind]}`), tot.map(x => el('td', {class: 'num'}, rp(x))), el('td', {class: 'num'}, rp(total(tot))))];
     };
-    doc = [kopEl('Umur Piutang & Utang', 'Per ' + fmtDate(asOf)), tbl(thead(th('Pihak'), buckets.map(b => th(b, 1)), th('Total', 1)), section('piutang'), section('utang')),
+    return [kopEl('Umur Piutang & Utang', 'Per ' + fmtDate(asOf)), tbl(thead(th('Pihak'), buckets.map(b => th(b, 1)), th('Total', 1)), section('piutang'), section('utang')),
       pMuted('Umur dihitung dari jatuh tempo sampai tanggal "Sampai". Tagihan tanpa jatuh tempo dianggap belum jatuh tempo.'), signEl()];
-  } else if (type === 'pph') {
+  },
+  pph({from, to, period, inRangeTx}) {
     const c = state.company, rate = (+c.pphRate || 0) / 100, {ent, last} = pphEligibility();
     const start = (from || inRangeTx.map(t => t.date).sort()[0] || today()).slice(0, 7), end = (to || today()).slice(0, 7);
     const ids = new Set(state.categories.filter(x => x.code === '5-501').map(x => x.id));
     const rows = [];
-    for (let ym = start; ym <= end && rows.length < 120; ym = addMonths(ym, 1)) {
-      const bruto = lrData(ym + '-01', lastDayOf(ym)).ti;
-      const pph = last && +ym.slice(0, 4) > last ? 0 : Math.floor(bruto * rate);
-      const due = `${addMonths(ym, 1)}-15`;
-      const pays = state.tx.filter(t => t.type === 'out' && ids.has(t.categoryId) && t.date.startsWith(addMonths(ym, 1)));
-      const paid = pays.reduce((s, t) => s + t.amount, 0);
-      const st = !pph ? ['Nihil', ''] : paid >= pph ? ['Lunas', 'in'] : due < today() ? ['Kurang setor', 'out'] : ['Belum jatuh tempo', 'warn'];
-      rows.push({ym, bruto, pph, due, paid, st, refs: pays.map(t => t.ref).join(', ')});
-    }
+    for (let ym = start; ym <= end && rows.length < 120; ym = addMonths(ym, 1)) rows.push(DLG.pphMonth(ym, rate, last, ids));
     const sumK = k => rows.reduce((s, r) => s + r[k], 0);
-    doc = [kopEl(`Rekap PPh Final ${String(c.pphRate).replace('.', ',')}% (PP 55/2022)`, period),
+    return [kopEl(`Rekap PPh Final ${String(c.pphRate).replace('.', ',')}% (PP 55/2022)`, period),
       tbl(thead(th('Masa'), th('Peredaran bruto', 1), th('PPh terutang', 1), th('Jatuh tempo'), th('Disetor', 1), th('No. bukti / NTPN'), th('Status')),
         rows.map(r => el('tr', null, el('td', null, `${MONTHS_FULL[+r.ym.slice(5) - 1]} ${r.ym.slice(0, 4)}`), el('td', {class: 'num'}, rp(r.bruto)), el('td', {class: 'num'}, rp(r.pph)),
           el('td', {style: 'white-space:nowrap'}, fmtDate(r.due)), el('td', {class: 'num'}, rp(r.paid)), el('td', null, r.refs), el('td', null, el('span', {class: 'badge ' + r.st[1]}, r.st[0])))),
         el('tr', {class: 'total'}, el('td', null, 'Total'), el('td', {class: 'num'}, rp(sumK('bruto'))), el('td', {class: 'num'}, rp(sumK('pph'))), el('td'), el('td', {class: 'num'}, rp(sumK('paid'))), el('td'), el('td'))),
       pMuted(`Peredaran bruto mengikuti ${state.company.basis === 'kas' ? 'penerimaan kas' : 'pendapatan akrual'} dari kategori pendapatan (usaha perantara cukup mencatat komisinya). Setor paling lambat tanggal 15 bulan berikutnya lewat kode billing Coretax (KAP-KJS 411128-420); setoran dengan NTPN dianggap telah melaporkan SPT Masa. Isi No. bukti transaksi setoran dengan NTPN agar mudah ditelusuri. ${ent.label}: PPh final berlaku ${ent.years} tahun pajak${last ? ` (s.d. ${last})` : ''}, untuk peredaran bruto ≤ Rp4,8 miliar setahun${ent.badan ? '; badan tidak mendapat pengurangan Rp500 juta' : '; orang pribadi bebas PPh atas peredaran bruto s.d. Rp500 juta setahun (hitung manual)'}.`), signEl()];
-  } else if (type === 'audit') {
+  },
+  audit({from, to, period}) {
     const list = state.audit.filter(a => inRange(a.ts.slice(0, 10), from, to)).slice().reverse();
-    doc = [kopEl('Jejak Audit', period), tbl(thead(th('Waktu'), th('Pengguna/perangkat'), th('Aksi'), th('Data'), th('Rincian')),
+    return [kopEl('Jejak Audit', period), tbl(thead(th('Waktu'), th('Pengguna/perangkat'), th('Aksi'), th('Data'), th('Rincian')),
       list.length ? list.slice(0, 3000).map(a => el('tr', null, el('td', {style: 'white-space:nowrap'}, new Date(a.ts).toLocaleString('id-ID')), el('td', null, a.by), el('td', null, el('span', {class: 'badge ' + (a.act === 'hapus' ? 'out' : a.act === 'tambah' ? 'in' : 'warn')}, a.act)), el('td', null, a.ent), el('td', null, a.info)))
         : el('tr', null, el('td', {colspan: 5, class: 'muted'}, 'Belum ada catatan pada periode ini.'))),
       pMuted('Jejak audit mencatat setiap penambahan, perubahan, dan penghapusan data beserta alasannya. Catatan ini tidak dapat diubah dari aplikasi.')];
-  }
-  doc ||= bizReport(type, from, to, period) || erpReport(type, from, to, period) || moreReport(type, from, to, period) || null;
+  },
+};
+function renderReport() {
+  fillSelect($('rAcc'), state.accounts);
+  const type = $('rType').value, from = cleanDate($('rFrom').value), to = cleanDate($('rTo').value);
+  DLG.reportWraps(type);
+  const period = DLG.reportPeriod(from, to), dayBefore = DLG.dayBefore(from);
+  const inRangeTx = state.tx.filter(t => inRange(t.date, from, to));
+  const make = Object.hasOwn(CORE_REPORTS, type) ? CORE_REPORTS[type] : null;
+  let doc = make ? make({from, to, period, dayBefore, inRangeTx}) : null;
+  if (doc === DLG.noAccount) { $('reportOut').replaceChildren(el('div', {class: 'empty'}, 'Belum ada akun.')); return; }
+  doc ||= DLG.extraReport(type, from, to, period);
   $('reportOut').replaceChildren(frag(doc, type !== 'audit' ? footerEl() : null));
 }
 ['rType', 'rFrom', 'rTo', 'rAcc'].forEach(id => $(id).oninput = renderReport);
@@ -2777,15 +2911,20 @@ function renderTradeLines() {
   $('tLines').querySelectorAll('.tline').forEach((row, n) => { row.querySelector('.tl-item').value = tradeLines[n].itemId || ''; });
   tradeSummaryBox();
 }
-function tradeDraft() {
-  const d = {...(editingTrade || {id: 'draft', created: Date.now()}), kind: tradeKind, date: $('tDate').value, ref: $('tRef').value.trim().slice(0, 40),
+// Isian jual/beli dibaca per kelompok; urutan kunci objek sama dengan sebelumnya (data tersimpan identik)
+Object.assign(DLG, {
+  tradeHead: () => ({kind: tradeKind, date: $('tDate').value, ref: $('tRef').value.trim().slice(0, 40),
     lines: tradeLines.filter(l => l.itemId && l.qty > 0).map(l => ({...l})), discount: parseMoney($('tDiscount').value),
-    extra: tradeKind === 'purchase' ? parseMoney($('tExtra').value) : 0, pay: $('tPay').value === 'credit' ? 'credit' : 'cash',
-    vendorId: tradeKind === 'purchase' ? $('tVendor').value || null : null, party: tradeKind === 'sale' ? $('tCust').value.trim().slice(0, 120) : '',
-    accountId: $('tPay').value === 'credit' ? null : $('tAcc').value, due: $('tPay').value === 'credit' ? $('tDue').value : '', desc: $('tDesc').value.trim().slice(0, 500),
-    srcId: editingTrade?.srcId || tradeSrc?.srcId || null, whId: $('tWh').value || null, salesId: tradeKind === 'sale' ? $('tSales').value || null : null,
-    wapu: tradeKind === 'sale' && $('tWapu').checked, wapuKind: $('tWapuKind').value === 'gov' ? 'gov' : 'other', cut: tradeKind === 'sale' && $('tCut').checked, fpNo: $('tFpNo').value.trim().slice(0, 40), fpDate: $('tFpDate').value,
-    poNo: tradeKind === 'sale' ? $('tPo').value.trim().slice(0, 60) : '', custAddr: tradeKind === 'sale' ? $('tCustAddr').value.trim().slice(0, 300) : '', custNpwp: tradeKind === 'sale' ? $('tCustNpwp').value.trim().slice(0, 30) : ''};
+    extra: tradeKind === 'purchase' ? parseMoney($('tExtra').value) : 0, pay: $('tPay').value === 'credit' ? 'credit' : 'cash'}),
+  tradeParty: () => ({vendorId: tradeKind === 'purchase' ? $('tVendor').value || null : null, party: tradeKind === 'sale' ? $('tCust').value.trim().slice(0, 120) : '',
+    accountId: $('tPay').value === 'credit' ? null : $('tAcc').value, due: $('tPay').value === 'credit' ? $('tDue').value : '', desc: $('tDesc').value.trim().slice(0, 500)}),
+  tradeMeta: () => ({srcId: editingTrade?.srcId || tradeSrc?.srcId || null, whId: $('tWh').value || null, salesId: tradeKind === 'sale' ? $('tSales').value || null : null,
+    wapu: tradeKind === 'sale' && $('tWapu').checked}),
+  tradeTax: () => ({wapuKind: $('tWapuKind').value === 'gov' ? 'gov' : 'other', cut: tradeKind === 'sale' && $('tCut').checked, fpNo: $('tFpNo').value.trim().slice(0, 40), fpDate: $('tFpDate').value,
+    poNo: tradeKind === 'sale' ? $('tPo').value.trim().slice(0, 60) : '', custAddr: tradeKind === 'sale' ? $('tCustAddr').value.trim().slice(0, 300) : '', custNpwp: tradeKind === 'sale' ? $('tCustNpwp').value.trim().slice(0, 30) : ''}),
+});
+function tradeDraft() {
+  const d = {...(editingTrade || {id: 'draft', created: Date.now()}), ...DLG.tradeHead(), ...DLG.tradeParty(), ...DLG.tradeMeta(), ...DLG.tradeTax()};
   return Object.assign(d, taxCalc(d));
 }
 function tradeSummaryBox() {
@@ -2848,43 +2987,66 @@ $('btnNewVendor').onclick = () => {
   afterVendor = v => { fillSelect($('tVendor'), state.vendors, 'Pilih vendor', x => x.name); $('tVendor').value = v.id; $('tVendor').onchange(); };
   openVendor();
 };
+Object.assign(DLG, {
+  tradeFields(t) {
+    $('tDate').value = t.date; $('tDesc').value = t.desc || ''; $('tCust').value = t.party || '';
+    $('tRef').dataset.auto = editingTrade ? '' : '1'; $('tRef').value = t.ref || '';
+    $('tPay').value = t.pay; $('tDue').value = t.due || '';
+    fillSelect($('tAcc'), state.accounts);
+    fillSelect($('tVendor'), state.vendors, 'Pilih vendor', x => x.name);
+    $('tVendor').value = t.vendorId || '';
+    if (t.accountId) $('tAcc').value = t.accountId;
+  },
+  tradeTaxFields(t) {
+    $('tWapu').checked = !!t.wapu && t.kind === 'sale'; $('tWapuKind').value = t.wapuKind || 'other'; $('tWapuKind').style.display = $('tWapu').checked ? '' : 'none'; $('tCut').checked = !!t.cut; $('tFpNo').value = t.fpNo || ''; $('tFpDate').value = t.fpDate || '';
+  },
+  tradeMoreFields(t) {
+    $('tPo').value = t.poNo || ''; $('tCustAddr').value = t.custAddr || ''; $('tCustNpwp').value = t.custNpwp || '';
+    $('tDiscount').value = t.discount ? t.discount.toLocaleString('id-ID') : '';
+    $('tExtra').value = t.extra ? t.extra.toLocaleString('id-ID') : '';
+  },
+  tradeSource(t) {
+    $('custList').replaceChildren(...[...new Set([...state.customers.map(x => x.name), ...state.trades.filter(x => x.kind === 'sale' && x.party).map(x => x.party)])].map(p => el('option', {value: p})));
+    tradeLines = t.lines.length ? t.lines.map(l => ({...l})) : [{itemId: '', qty: 1, price: 0}];
+    if (editingTrade) tradeSrc = null;
+    if (tradeSrc) { tradeLines = tradeSrc.lines.map(l => ({...l})); $('tCust').value = tradeSrc.party || ''; $('tCustAddr').value = tradeSrc.addr || ''; $('tCustNpwp').value = tradeSrc.npwp || ''; $('tVendor').value = tradeSrc.vendorId || ''; $('tPo').value = tradeSrc.ref || ''; }
+  },
+  tradeExtras(t) {
+    fillSelect($('tSales'), state.salespeople, 'Tanpa tenaga penjual', x => x.name);
+    $('tSalesWrap').style.display = state.salespeople.length && t.kind === 'sale' ? '' : 'none';
+    $('tSales').value = t.salesId || '';
+    fillSelect($('tWh'), state.warehouses, 'Gudang utama');
+    $('tWhWrap').style.display = state.warehouses.length ? '' : 'none';
+    $('tWh').value = t.whId || '';
+  },
+  tradeButtons(t, ro) {
+    $('btnSaveTrade').style.display = ro ? 'none' : '';
+    $('btnDeleteTrade').style.display = editingTrade && !ro ? '' : 'none';
+    $('btnPrintTrade').style.display = editingTrade && t.kind === 'sale' ? '' : 'none';
+    $('btnReturnTrade').style.display = editingTrade ? '' : 'none';
+  },
+  tradeReturns(t) {
+    return editingTrade && retOf(t).length ? [el('h3', {style: 'font-size:13px;margin:14px 0 6px'}, 'Retur'), el('table', null, el('tbody', null, retOf(t).map(r => el('tr', null, el('td', null, fmtDate(r.date)), el('td', null, r.ref), el('td', {class: 'num'}, rp(r.dpp)),
+      el('td', {class: 'num'}, el('button', {type: 'button', class: 'btn sm danger', 'data-act': 'delReturn', 'data-id': r.id}, 'Hapus'))))))] : [];
+  },
+});
 function openTrade(id, kind) {
   if (!state.accounts.length) return toast('Tambahkan akun dulu di menu Atur');
   editingTrade = id ? state.trades.find(t => t.id === id) : null;
   const t = editingTrade || {kind: kind || 'sale', date: today(), pay: 'cash', lines: [], discount: 0, extra: 0};
-  $('tDate').value = t.date; $('tDesc').value = t.desc || ''; $('tCust').value = t.party || '';
-  $('tRef').dataset.auto = editingTrade ? '' : '1'; $('tRef').value = t.ref || '';
-  $('tPay').value = t.pay; $('tDue').value = t.due || '';
-  fillSelect($('tAcc'), state.accounts);
-  fillSelect($('tVendor'), state.vendors, 'Pilih vendor', x => x.name);
-  $('tVendor').value = t.vendorId || '';
-  if (t.accountId) $('tAcc').value = t.accountId;
-  $('tWapu').checked = !!t.wapu && t.kind === 'sale'; $('tWapuKind').value = t.wapuKind || 'other'; $('tWapuKind').style.display = $('tWapu').checked ? '' : 'none'; $('tCut').checked = !!t.cut; $('tFpNo').value = t.fpNo || ''; $('tFpDate').value = t.fpDate || '';
-  $('tPo').value = t.poNo || ''; $('tCustAddr').value = t.custAddr || ''; $('tCustNpwp').value = t.custNpwp || '';
-  $('tDiscount').value = t.discount ? t.discount.toLocaleString('id-ID') : '';
-  $('tExtra').value = t.extra ? t.extra.toLocaleString('id-ID') : '';
-  $('custList').replaceChildren(...[...new Set([...state.customers.map(x => x.name), ...state.trades.filter(x => x.kind === 'sale' && x.party).map(x => x.party)])].map(p => el('option', {value: p})));
-  tradeLines = t.lines.length ? t.lines.map(l => ({...l})) : [{itemId: '', qty: 1, price: 0}];
-  if (editingTrade) tradeSrc = null;
-  if (tradeSrc) { tradeLines = tradeSrc.lines.map(l => ({...l})); $('tCust').value = tradeSrc.party || ''; $('tCustAddr').value = tradeSrc.addr || ''; $('tCustNpwp').value = tradeSrc.npwp || ''; $('tVendor').value = tradeSrc.vendorId || ''; $('tPo').value = tradeSrc.ref || ''; }
-  fillSelect($('tSales'), state.salespeople, 'Tanpa tenaga penjual', x => x.name);
-  $('tSalesWrap').style.display = state.salespeople.length && t.kind === 'sale' ? '' : 'none';
-  $('tSales').value = t.salesId || '';
-  fillSelect($('tWh'), state.warehouses, 'Gudang utama');
-  $('tWhWrap').style.display = state.warehouses.length ? '' : 'none';
-  $('tWh').value = t.whId || '';
+  DLG.tradeFields(t);
+  DLG.tradeTaxFields(t);
+  DLG.tradeMoreFields(t);
+  DLG.tradeSource(t);
+  DLG.tradeExtras(t);
   setTradeKind(t.kind); setTradePay();
   const ro = tradeReadOnly(editingTrade);
   $('tradeTitle').textContent = editingTrade ? (t.kind === 'sale' ? 'Detail Penjualan' : 'Detail Pembelian') : 'Jual / Beli Baru';
   $('tradeNote').style.display = ro ? '' : 'none'; $('tradeNote').textContent = ro;
   $('tradeForm').querySelectorAll('.bd input, .bd select, .bd textarea, .bd button').forEach(x => x.disabled = !!ro);
   document.querySelectorAll('#tradeKindSeg button').forEach(b => b.disabled = !!editingTrade);
-  $('btnSaveTrade').style.display = ro ? 'none' : '';
-  $('btnDeleteTrade').style.display = editingTrade && !ro ? '' : 'none';
-  $('btnPrintTrade').style.display = editingTrade && t.kind === 'sale' ? '' : 'none';
-  $('btnReturnTrade').style.display = editingTrade ? '' : 'none';
-  $('tReturns').replaceChildren(...(editingTrade && retOf(t).length ? [el('h3', {style: 'font-size:13px;margin:14px 0 6px'}, 'Retur'), el('table', null, el('tbody', null, retOf(t).map(r => el('tr', null, el('td', null, fmtDate(r.date)), el('td', null, r.ref), el('td', {class: 'num'}, rp(r.dpp)),
-    el('td', {class: 'num'}, el('button', {type: 'button', class: 'btn sm danger', 'data-act': 'delReturn', 'data-id': r.id}, 'Hapus'))))))] : []));
+  DLG.tradeButtons(t, ro);
+  $('tReturns').replaceChildren(...DLG.tradeReturns(t));
   $('tradeDialog').showModal();
 }
 // Membuat atau memperbarui transaksi kas / piutang-utang yang menyertai jual beli
@@ -2908,35 +3070,60 @@ function postTradeCredit(tx, debt, data) {
 $('btnCancelTrade').onclick = () => $('tradeDialog').close();
 $('tCust').addEventListener('change', () => { const c = state.customers.find(x => x.name === $('tCust').value.trim()); if (c) { $('tCustAddr').value ||= c.address; $('tCustNpwp').value ||= c.npwp; $('tWapu').checked = c.wapu; $('tWapu').onchange(); } });
 $('tradeDialog').addEventListener('close', () => { tradeSrc = null; });
+// Pesan galat isian jual/beli, atau '' bila sah (urutan = urutan pesan yang tampil)
+Object.assign(DLG, {
+  tradeError(d) {
+    if (!DATE_RE.test(d.date)) return 'Isi tanggal';
+    if (isLocked(d.date)) return lockMsg();
+    if (!d.ref) return 'No. bukti wajib diisi';
+    if (state.trades.some(t => t !== editingTrade && t.ref === d.ref) || state.tx.some(t => t.ref === d.ref && t.tradeId !== d.id)) return `No. bukti ${d.ref} sudah dipakai`;
+    return '';
+  },
+  tradeItemsError(d) {
+    if (d.kind === 'purchase' && !d.vendorId) return 'Pilih vendor/supplier';
+    if (!d.lines.length) return 'Tambahkan minimal satu barang';
+    if (tradeTotal(d) <= 0 || tradePay(d) <= 0) return 'Total harus lebih dari 0';
+    return '';
+  },
+  tradePayError(d) {
+    if (d.pay === 'credit' && d.kind === 'sale' && !d.party) return 'Isi nama pelanggan untuk penjualan kredit';
+    if (d.pay === 'credit' && d.due && d.due < d.date) return 'Jatuh tempo tidak boleh sebelum tanggal';
+    if (d.pay === 'cash' && !d.accountId) return 'Pilih akun kas/bank';
+    return '';
+  },
+  // Batas kredit pelanggan: '' bila boleh disimpan (pimpinan/keuangan menyetujui), selain itu pesan penolakan
+  tradeCredit(cand) {
+    const credit = creditProblem(cand);
+    if (!credit) return '';
+    if (!canApprove()) return credit + '. Perlu persetujuan pimpinan atau keuangan.';
+    if (!confirm(credit + '. Tetap simpan?')) return 'Dibatalkan';
+    return '';
+  },
+  tradeStore(cand, id) {
+    if (editingTrade) {
+      const before = tradeSummary(editingTrade);
+      Object.assign(editingTrade, cand);
+      postTrade(editingTrade);
+      log('ubah', 'jual beli', id, `${before} ⇒ ${tradeSummary(editingTrade)}`);
+    } else {
+      state.trades.push(cand);
+      postTrade(cand);
+      log('tambah', 'jual beli', id, tradeSummary(cand));
+    }
+  },
+});
 $('tradeForm').onsubmit = e => {
   const fail = msg => { e.preventDefault(); toast(msg); };
   if (tradeReadOnly(editingTrade)) return fail(tradeReadOnly(editingTrade));
   const d = tradeDraft();
-  if (!DATE_RE.test(d.date)) return fail('Isi tanggal');
-  if (isLocked(d.date)) return fail(lockMsg());
-  if (!d.ref) return fail('No. bukti wajib diisi');
-  if (state.trades.some(t => t !== editingTrade && t.ref === d.ref) || state.tx.some(t => t.ref === d.ref && t.tradeId !== d.id)) return fail(`No. bukti ${d.ref} sudah dipakai`);
-  if (d.kind === 'purchase' && !d.vendorId) return fail('Pilih vendor/supplier');
-  if (!d.lines.length) return fail('Tambahkan minimal satu barang');
-  if (tradeTotal(d) <= 0 || tradePay(d) <= 0) return fail('Total harus lebih dari 0');
-  if (d.pay === 'credit' && d.kind === 'sale' && !d.party) return fail('Isi nama pelanggan untuk penjualan kredit');
-  if (d.pay === 'credit' && d.due && d.due < d.date) return fail('Jatuh tempo tidak boleh sebelum tanggal');
-  if (d.pay === 'cash' && !d.accountId) return fail('Pilih akun kas/bank');
+  const err = DLG.tradeError(d) || DLG.tradeItemsError(d) || DLG.tradePayError(d);
+  if (err) return fail(err);
   const id = editingTrade?.id || uid(), cand = {...d, id};
   const r = stockCalc([...state.trades.filter(t => t !== editingTrade), cand]);
   if (r.neg.size) return fail('Stok tidak cukup: ' + [...r.neg].map(x => itemOf(x)?.name).join(', '));
-  const credit = creditProblem(cand);
-  if (credit) { if (!canApprove()) return fail(credit + '. Perlu persetujuan pimpinan atau keuangan.'); if (!confirm(credit + '. Tetap simpan?')) return fail('Dibatalkan'); }
-  if (editingTrade) {
-    const before = tradeSummary(editingTrade);
-    Object.assign(editingTrade, cand);
-    postTrade(editingTrade);
-    log('ubah', 'jual beli', id, `${before} ⇒ ${tradeSummary(editingTrade)}`);
-  } else {
-    state.trades.push(cand);
-    postTrade(cand);
-    log('tambah', 'jual beli', id, tradeSummary(cand));
-  }
+  const block = DLG.tradeCredit(cand);
+  if (block) return fail(block);
+  DLG.tradeStore(cand, id);
   save(); toast(`${d.kind === 'sale' ? 'Penjualan' : 'Pembelian'} tersimpan · ${d.ref}`);
 };
 $('btnDeleteTrade').onclick = () => {
@@ -2992,25 +3179,48 @@ $('retSettle').onchange = retRefresh;
 $('retDate').onchange = () => { $('retRef').value = nextCode(returningTrade.kind === 'sale' ? 'RJ' : 'RB', $('retDate').value || today(), state.returns.map(r => r.ref)); };
 $('btnCancelRet').onclick = () => $('retDialog').close();
 $('btnReturnTrade').onclick = () => { if (editingTrade) { const t = editingTrade; $('tradeDialog').close(); openReturn(t); } };
+Object.assign(DLG, {
+  // Pesan galat isian retur, atau '' bila sah (urutan = urutan pesan yang tampil)
+  retError(t, date, ref, lines) {
+    if (!DATE_RE.test(date)) return 'Isi tanggal retur';
+    if (date < t.date) return 'Tanggal retur tidak boleh sebelum tanggal transaksi';
+    if (isLocked(date)) return lockMsg();
+    if (!ref) return 'No. bukti wajib diisi';
+    if (state.returns.some(r => r.ref === ref) || state.tx.some(x => x.ref === ref)) return `No. bukti ${ref} sudah dipakai`;
+    if (!lines.length) return 'Isi jumlah yang diretur';
+    if ([...$('retLines').querySelectorAll('input')].some(x => parseQty(x.value) > +x.dataset.max)) return 'Jumlah retur melebihi sisa';
+    return '';
+  },
+  retRecord: (t, date, ref, lines, settle) => ({id: uid(), created: Date.now(), kind: t.kind, origId: t.id, date, ref, lines, settle,
+    accountId: settle === 'cash' ? $('retAcc').value : null, debtId: null, desc: $('retDesc').value.trim().slice(0, 500), ...retCalc(t, lines)}),
+  // Nilai retur dan sisa tagihan; nota retur dikaitkan ke tagihannya
+  retDebtError(r, pay, debt) {
+    if (pay <= 0) return 'Nilai retur harus lebih dari 0';
+    if (r.settle === 'debt') {
+      if (!debt || pay > remainOf(debt)) return 'Nilai retur melebihi sisa tagihan; pilih pengembalian uang';
+      r.debtId = debt.id;
+    }
+    return '';
+  },
+  retPost(t, r, pay) {
+    const {date, ref, settle} = r;
+    state.returns.push(r);
+    if (settle === 'cash') state.tx.push({id: uid(), created: Date.now(), type: t.kind === 'sale' ? 'out' : 'in', date, ref, amount: pay, accountId: r.accountId, categoryId: tradeCat(t)?.id, toAccountId: null, desc: `Retur ${t.ref}`, returnId: r.id});
+    log('tambah', 'retur', r.id, `${ref} · ${date} · retur ${t.ref} · DPP ${rp(r.dpp)} · PPN ${rp(r.ppn)} · ${settle === 'cash' ? 'uang' : 'nota retur'}`);
+  },
+});
 $('retForm').onsubmit = e => {
   const fail = msg => { e.preventDefault(); toast(msg); };
   const t = returningTrade, date = $('retDate').value, ref = $('retRef').value.trim().slice(0, 40), lines = retDraftLines(), settle = $('retSettle').value === 'debt' ? 'debt' : 'cash';
-  if (!DATE_RE.test(date)) return fail('Isi tanggal retur');
-  if (date < t.date) return fail('Tanggal retur tidak boleh sebelum tanggal transaksi');
-  if (isLocked(date)) return fail(lockMsg());
-  if (!ref) return fail('No. bukti wajib diisi');
-  if (state.returns.some(r => r.ref === ref) || state.tx.some(x => x.ref === ref)) return fail(`No. bukti ${ref} sudah dipakai`);
-  if (!lines.length) return fail('Isi jumlah yang diretur');
-  if ([...$('retLines').querySelectorAll('input')].some(x => parseQty(x.value) > +x.dataset.max)) return fail('Jumlah retur melebihi sisa');
-  const r = {id: uid(), created: Date.now(), kind: t.kind, origId: t.id, date, ref, lines, settle, accountId: settle === 'cash' ? $('retAcc').value : null, debtId: null, desc: $('retDesc').value.trim().slice(0, 500), ...retCalc(t, lines)};
+  const err = DLG.retError(t, date, ref, lines);
+  if (err) return fail(err);
+  const r = DLG.retRecord(t, date, ref, lines, settle);
   const pay = retPay(r), debt = tradeDebt(t);
-  if (pay <= 0) return fail('Nilai retur harus lebih dari 0');
-  if (settle === 'debt') { if (!debt || pay > remainOf(debt)) return fail('Nilai retur melebihi sisa tagihan; pilih pengembalian uang'); r.debtId = debt.id; }
+  const bad = DLG.retDebtError(r, pay, debt);
+  if (bad) return fail(bad);
   const chk = stockCalc(state.trades, state.items, [...state.returns, r]);
   if (chk.neg.size) return fail('Stok tidak cukup untuk diretur: ' + [...chk.neg].map(x => itemOf(x)?.name).join(', '));
-  state.returns.push(r);
-  if (settle === 'cash') state.tx.push({id: uid(), created: Date.now(), type: t.kind === 'sale' ? 'out' : 'in', date, ref, amount: pay, accountId: r.accountId, categoryId: tradeCat(t)?.id, toAccountId: null, desc: `Retur ${t.ref}`, returnId: r.id});
-  log('tambah', 'retur', r.id, `${ref} · ${date} · retur ${t.ref} · DPP ${rp(r.dpp)} · PPN ${rp(r.ppn)} · ${settle === 'cash' ? 'uang' : 'nota retur'}`);
+  DLG.retPost(t, r, pay);
   save(); toast('Retur tersimpan · ' + ref);
 };
 function delReturn(id) {
@@ -3168,35 +3378,62 @@ $('btnSetorPot').onclick = () => setorPajak(ACC_PPH_POT, 'PPh potput');
 $('btnSetorWapu').onclick = () => setorPajak(ACC_PPN_WAPU, 'PPN WAPU');
 
 /* Invoice: susunan baku penagihan B2B: identitas penjual & pembeli, nomor dan tanggal, rincian, pajak, jumlah terhutang, cara bayar, tanda tangan */
-function printInvoice(t) {
-  const c = state.company, debt = tradeDebt(t), total = tradeTotal(t), gross = total + t.ppn, retAmt = retOf(t).reduce((s, r) => s + retPay(r), 0), due = tradePay(t) - retAmt;
-  const remain = debt ? Math.max(0, remainOf(debt)) : 0, paid = !debt || remain <= 0, sub = t.lines.reduce((s, l) => s + l.qty * l.price, 0);
-  const meta = [c.address, c.phone, c.email].filter(Boolean).join(' · ');
-  const ids = [c.npwp && 'NPWP ' + c.npwp, c.nib && 'NIB ' + c.nib].filter(Boolean).join(' · ');
-  const kv = [['Tanggal', fmtDate(t.date)], ['Jatuh tempo', t.pay === 'credit' ? (t.due ? fmtDate(t.due) : 'Sesuai kesepakatan') : 'Saat diterima'], ['No. PO / kontrak', t.poNo], ['No. faktur pajak', t.fpNo]].filter(x => x[1]);
-  const row = (a, b, neg) => el('tr', null, el('td', null, a), el('td', null, neg ? '(' + rp(b) + ')' : rp(b)));
-  $('printArea').replaceChildren(el('div', {class: 'inv'},
-    el('div', {class: 'inv-top'},
+// Invoice cetak: angka dan tiap bagian dirakit fungsi kecil (isi sama dengan sebelumnya)
+Object.assign(DLG, {
+  invNums(t) {
+    const debt = tradeDebt(t), total = tradeTotal(t), gross = total + t.ppn, retAmt = retOf(t).reduce((s, r) => s + retPay(r), 0), due = tradePay(t) - retAmt;
+    const remain = debt ? Math.max(0, remainOf(debt)) : 0, paid = !debt || remain <= 0, sub = t.lines.reduce((s, l) => s + l.qty * l.price, 0);
+    return {debt, total, gross, retAmt, due, remain, paid, sub};
+  },
+  invRow: (a, b, neg) => el('tr', null, el('td', null, a), el('td', null, neg ? '(' + rp(b) + ')' : rp(b))),
+  invTop(t, paid) {
+    const c = state.company;
+    const meta = [c.address, c.phone, c.email].filter(Boolean).join(' · ');
+    const ids = [c.npwp && 'NPWP ' + c.npwp, c.nib && 'NIB ' + c.nib].filter(Boolean).join(' · ');
+    return el('div', {class: 'inv-top'},
       el('div', {class: 'inv-co'}, logoEl(56), el('div', null, el('b', null, c.name || 'Nama Perusahaan'), c.tagline ? [el('i', null, c.tagline), el('br')] : null, meta, ids ? [el('br'), ids] : null)),
-      el('div', {class: 'inv-title'}, el('h1', null, 'INVOICE'), el('div', null, el('b', null, t.ref)), el('span', {class: 'inv-status ' + (paid ? 'paid' : 'due')}, paid ? 'LUNAS' : 'BELUM LUNAS'))),
-    el('div', {class: 'inv-meta'},
+      el('div', {class: 'inv-title'}, el('h1', null, 'INVOICE'), el('div', null, el('b', null, t.ref)), el('span', {class: 'inv-status ' + (paid ? 'paid' : 'due')}, paid ? 'LUNAS' : 'BELUM LUNAS')));
+  },
+  invMeta(t) {
+    const kv = [['Tanggal', fmtDate(t.date)], ['Jatuh tempo', t.pay === 'credit' ? (t.due ? fmtDate(t.due) : 'Sesuai kesepakatan') : 'Saat diterima'], ['No. PO / kontrak', t.poNo], ['No. faktur pajak', t.fpNo]].filter(x => x[1]);
+    return el('div', {class: 'inv-meta'},
       el('div', null, el('div', {class: 'inv-lbl'}, 'Ditagihkan kepada'), el('b', null, partyOf(t)), t.custAddr ? [el('br'), t.custAddr] : null, t.custNpwp ? [el('br'), 'NPWP ' + t.custNpwp] : null),
-      tblC('inv-kv', kv.map(([a, b]) => el('tr', null, el('td', null, a), el('td', null, b))))),
-    el('table', {class: 'lines'}, el('thead', null, el('tr', null, el('th', {style: 'width:34px'}, 'No'), el('th', null, 'Deskripsi'), el('th', {class: 'num'}, 'Jumlah'), el('th', {class: 'num'}, 'Harga satuan'), el('th', {class: 'num'}, 'Subtotal'))),
+      tblC('inv-kv', kv.map(([a, b]) => el('tr', null, el('td', null, a), el('td', null, b)))));
+  },
+  invLines(t) {
+    return el('table', {class: 'lines'}, el('thead', null, el('tr', null, el('th', {style: 'width:34px'}, 'No'), el('th', null, 'Deskripsi'), el('th', {class: 'num'}, 'Jumlah'), el('th', {class: 'num'}, 'Harga satuan'), el('th', {class: 'num'}, 'Subtotal'))),
       el('tbody', null, t.lines.map((l, n) => { const it = itemOf(l.itemId); return el('tr', null, el('td', null, n + 1), el('td', null, it?.name, it?.code ? [' ', el('span', {style: 'color:#566878'}, `(${it.code})`)] : null),
-        el('td', {class: 'num'}, `${fmtQty(l.qty)} ${it?.unit ?? ''}`), el('td', {class: 'num'}, rp(l.price)), el('td', {class: 'num'}, rp(l.qty * l.price))); }))),
-    el('div', {class: 'inv-bottom'},
-      el('div', null,
-        c.bankInfo ? [el('div', {class: 'inv-lbl'}, 'Pembayaran ke'), el('div', {class: 'inv-pay'}, `${c.bankInfo}\nCantumkan nomor invoice ${t.ref ?? ''} pada berita transfer.`)] : null,
-        el('div', {class: 'inv-lbl', style: 'margin-top:12px'}, 'Terbilang'), el('i', null, terbilang(due)),
-        t.desc || c.invoiceNote ? [el('div', {class: 'inv-lbl', style: 'margin-top:12px'}, 'Catatan'), t.desc || c.invoiceNote] : null),
-      tblC('inv-sum', row('Subtotal', Math.round(sub)), t.discount ? row('Diskon', t.discount, true) : null,
-        t.ppn ? [row('Dasar pengenaan pajak', total), row(`PPN (${state.tax.ppnRate}% × ${state.tax.dppNum}/${state.tax.dppDen})`, t.ppn), row('Jumlah tagihan', gross)] : null,
-        t.wapu && t.ppn ? row('PPN dipungut pembeli (WAPU)', t.ppn, true) : null,
-        t.pphParts.map(x => row(`${PPH_LABEL[x.code]} ${String(x.rate).replace('.', ',')}%`, x.amt, true)),
-        retAmt ? row('Retur', retAmt, true) : null,
-        el('tr', {class: 'grand'}, el('td', null, paid ? 'Total dibayar' : 'Jumlah harus dibayar'), el('td', null, rp(debt && !paid ? remain : due))))),
-    el('div', {class: 'inv-sign'}, el('div', null, 'Hormat kami,', due > 5000000 ? el('div', {class: 'inv-stamp'}, 'Meterai Rp10.000') : el('div', {style: 'height:66px'}), el('b', null, c.checkedName || '(..............................)'), el('div', null, c.checkedTitle))),
+        el('td', {class: 'num'}, `${fmtQty(l.qty)} ${it?.unit ?? ''}`), el('td', {class: 'num'}, rp(l.price)), el('td', {class: 'num'}, rp(l.qty * l.price))); })));
+  },
+  invNotes(t, due) {
+    const c = state.company;
+    return el('div', null,
+      c.bankInfo ? [el('div', {class: 'inv-lbl'}, 'Pembayaran ke'), el('div', {class: 'inv-pay'}, `${c.bankInfo}\nCantumkan nomor invoice ${t.ref ?? ''} pada berita transfer.`)] : null,
+      el('div', {class: 'inv-lbl', style: 'margin-top:12px'}, 'Terbilang'), el('i', null, terbilang(due)),
+      t.desc || c.invoiceNote ? [el('div', {class: 'inv-lbl', style: 'margin-top:12px'}, 'Catatan'), t.desc || c.invoiceNote] : null);
+  },
+  invSum(t, n) {
+    const row = DLG.invRow;
+    return tblC('inv-sum', row('Subtotal', Math.round(n.sub)), t.discount ? row('Diskon', t.discount, true) : null,
+      t.ppn ? [row('Dasar pengenaan pajak', n.total), row(`PPN (${state.tax.ppnRate}% × ${state.tax.dppNum}/${state.tax.dppDen})`, t.ppn), row('Jumlah tagihan', n.gross)] : null,
+      t.wapu && t.ppn ? row('PPN dipungut pembeli (WAPU)', t.ppn, true) : null,
+      t.pphParts.map(x => row(`${PPH_LABEL[x.code]} ${String(x.rate).replace('.', ',')}%`, x.amt, true)),
+      n.retAmt ? row('Retur', n.retAmt, true) : null,
+      el('tr', {class: 'grand'}, el('td', null, n.paid ? 'Total dibayar' : 'Jumlah harus dibayar'), el('td', null, rp(n.debt && !n.paid ? n.remain : n.due))));
+  },
+  invSign(due) {
+    const c = state.company;
+    return el('div', {class: 'inv-sign'}, el('div', null, 'Hormat kami,', due > 5000000 ? el('div', {class: 'inv-stamp'}, 'Meterai Rp10.000') : el('div', {style: 'height:66px'}), el('b', null, c.checkedName || '(..............................)'), el('div', null, c.checkedTitle)));
+  },
+});
+function printInvoice(t) {
+  const n = DLG.invNums(t);
+  $('printArea').replaceChildren(el('div', {class: 'inv'},
+    DLG.invTop(t, n.paid),
+    DLG.invMeta(t),
+    DLG.invLines(t),
+    el('div', {class: 'inv-bottom'}, DLG.invNotes(t, n.due), DLG.invSum(t, n)),
+    DLG.invSign(n.due),
     el('div', {class: 'inv-foot'}, 'Terima kasih atas kepercayaan Anda.')));
   document.body.classList.add('print-voucher');
   window.print();
@@ -3395,16 +3632,15 @@ $('btnSaveRules').onclick = () => {
 /* Dialog karyawan */
 let editingEmp = null;
 const EMP_TEXT = {eName: 'name', eNik: 'nik', eNpwp: 'npwp', eTitle: 'title', eTkNo: 'bpjsTkNo', eKesNo: 'bpjsKesNo', eBank: 'bank'};
-function showEmpFields() {
-  const st = $('eStatus').value;
-  $('eEndWrap').style.display = st === 'pkwt' ? '' : 'none';
-  $('eWageLabel').textContent = st === 'harian' ? 'Upah per hari (Rp)' : 'Gaji pokok per bulan (Rp)';
-  const w = parseMoney($('eWage').value) + parseMoney($('eAllow').value), hr = state.hr, notes = [];
-  if (st !== 'harian' && hr.umpMode === 'wajib' && hr.ump && w && w < hr.ump) notes.push(el('span', {class: 'out'}, `Upah di bawah UMP/UMK ${rp(hr.ump)}.`));
-  if (st !== 'harian' && hr.umpMode === 'kesepakatan' && hr.floor && w && w < hr.floor) notes.push(el('span', {class: 'out'}, `Upah di bawah batas bawah kesepakatan ${rp(hr.floor)}.`));
-  if (st !== 'harian' && hr.umpMode === 'wajib' && !hr.ump) notes.push('Isi nilai UMP/UMK di tab Aturan agar upah bisa diperiksa.');
-  if (st === 'pkwt') {
-    notes.push('PKWT tidak boleh untuk pekerjaan tetap dan seluruh jangka waktunya beserta perpanjangan paling lama 5 tahun (PP 35/2021 Pasal 8).');
+Object.assign(DLG, {
+  // Upah di bawah UMP/UMK (mode wajib) atau di bawah batas bawah kesepakatan; null bila tidak ada catatan
+  empMinNote(w, hr) {
+    if (hr.umpMode === 'wajib' && hr.ump && w && w < hr.ump) return el('span', {class: 'out'}, `Upah di bawah UMP/UMK ${rp(hr.ump)}.`);
+    if (hr.umpMode === 'kesepakatan' && hr.floor && w && w < hr.floor) return el('span', {class: 'out'}, `Upah di bawah batas bawah kesepakatan ${rp(hr.floor)}.`);
+    return null;
+  },
+  empPkwtNotes(w, hr) {
+    const notes = ['PKWT tidak boleh untuk pekerjaan tetap dan seluruh jangka waktunya beserta perpanjangan paling lama 5 tahun (PP 35/2021 Pasal 8).'];
     const j = $('eJoin').value, end = $('eEnd').value;
     if (j && end && monthsBetween(j, end) > 60) notes.push(el('span', {class: 'out'}, 'Jangka waktu kontrak melebihi 5 tahun.'));
     if (j && w) {
@@ -3412,7 +3648,16 @@ function showEmpFields() {
       notes.push(hr.umpMode === 'kesepakatan' ? 'Uang kompensasi saat kontrak berakhir mengikuti kesepakatan (usaha mikro/kecil).'
         : m >= 1 ? `Perkiraan uang kompensasi saat kontrak berakhir: ${rp(Math.round(m / 12 * w))} (${m} bulan ÷ 12 × upah).` : '');
     }
-  }
+    return notes;
+  },
+});
+function showEmpFields() {
+  const st = $('eStatus').value;
+  $('eEndWrap').style.display = st === 'pkwt' ? '' : 'none';
+  $('eWageLabel').textContent = st === 'harian' ? 'Upah per hari (Rp)' : 'Gaji pokok per bulan (Rp)';
+  const w = parseMoney($('eWage').value) + parseMoney($('eAllow').value), hr = state.hr, notes = [];
+  if (st !== 'harian') notes.push(DLG.empMinNote(w, hr), hr.umpMode === 'wajib' && !hr.ump ? 'Isi nilai UMP/UMK di tab Aturan agar upah bisa diperiksa.' : null);
+  if (st === 'pkwt') notes.push(...DLG.empPkwtNotes(w, hr));
   $('eHint').replaceChildren(...notes.filter(Boolean).flatMap((x, i) => i ? [el('br'), x] : [x]));
 }
 function openEmp(id) {
@@ -3431,32 +3676,51 @@ function openEmp(id) {
 moneyInput($('eWage')); moneyInput($('eAllow'));
 ['eStatus', 'eWage', 'eAllow', 'eJoin', 'eEnd'].forEach(id => $(id).addEventListener('input', showEmpFields));
 $('btnCancelEmp').onclick = () => $('empDialog').close();
+Object.assign(DLG, {
+  // Pesan galat isian karyawan, atau '' bila sah (urutan = urutan pesan yang tampil)
+  empError(name, status) {
+    if (!name) return 'Isi nama karyawan';
+    if (!DATE_RE.test($('eJoin').value)) return 'Isi tanggal mulai kerja';
+    if (parseMoney($('eWage').value) <= 0) return 'Isi upah';
+    const nik = $('eNik').value.trim();
+    if (nik && !/^\d{16}$/.test(nik)) return 'NIK harus 16 angka';
+    return DLG.empDateError(status);
+  },
+  empDateError(status) {
+    const join = $('eJoin').value, end = $('eEnd').value, exit = $('eExit').value;
+    if (status === 'pkwt' && !DATE_RE.test(end)) return 'Isi tanggal berakhir kontrak (PKWT)';
+    if (status === 'pkwt' && end <= join) return 'Tanggal berakhir kontrak harus setelah tanggal mulai';
+    if (status === 'pkwt' && monthsBetween(join, end) > 60) return 'PKWT paling lama 5 tahun termasuk perpanjangan';
+    if (exit && exit < join) return 'Tanggal keluar tidak boleh sebelum tanggal mulai';
+    return '';
+  },
+  empData(status) {
+    const data = {gender: $('eGender').value === 'P' ? 'P' : 'L', status, ptkp: $('ePtkp').value, taxBy: $('eTaxBy').value === 'perusahaan' ? 'perusahaan' : 'karyawan',
+      joinDate: $('eJoin').value, endDate: status === 'pkwt' ? $('eEnd').value : '', exitDate: $('eExit').value,
+      wage: parseMoney($('eWage').value), allow: parseMoney($('eAllow').value), bpjsTk: $('eTk').checked, bpjsKes: $('eKes').checked};
+    Object.entries(EMP_TEXT).forEach(([el, k]) => data[k] = $(el).value.trim().slice(0, 120));
+    return data;
+  },
+  // Rincian pribadi dan upah tidak ditulis ke jejak audit, karena jejak audit terbaca semua anggota
+  empStore(data, status) {
+    if (editingEmp) {
+      Object.assign(editingEmp, data);
+      log('ubah', 'karyawan', editingEmp.id, `${data.name} · ${EMP_STATUS[status]}`);
+    } else {
+      const e = {id: uid(), created: Date.now(), ...data};
+      state.employees.push(e);
+      log('tambah', 'karyawan', e.id, `${data.name} · ${EMP_STATUS[status]}`);
+    }
+  },
+});
 $('empForm').onsubmit = ev => {
   const fail = msg => { ev.preventDefault(); toast(msg); };
   const name = $('eName').value.trim(), status = $('eStatus').value;
-  if (!name) return fail('Isi nama karyawan');
-  if (!DATE_RE.test($('eJoin').value)) return fail('Isi tanggal mulai kerja');
-  if (parseMoney($('eWage').value) <= 0) return fail('Isi upah');
-  const nik = $('eNik').value.trim();
-  if (nik && !/^\d{16}$/.test(nik)) return fail('NIK harus 16 angka');
-  if (status === 'pkwt' && !DATE_RE.test($('eEnd').value)) return fail('Isi tanggal berakhir kontrak (PKWT)');
-  if (status === 'pkwt' && $('eEnd').value <= $('eJoin').value) return fail('Tanggal berakhir kontrak harus setelah tanggal mulai');
-  if (status === 'pkwt' && monthsBetween($('eJoin').value, $('eEnd').value) > 60) return fail('PKWT paling lama 5 tahun termasuk perpanjangan');
-  if ($('eExit').value && $('eExit').value < $('eJoin').value) return fail('Tanggal keluar tidak boleh sebelum tanggal mulai');
-  const data = {gender: $('eGender').value === 'P' ? 'P' : 'L', status, ptkp: $('ePtkp').value, taxBy: $('eTaxBy').value === 'perusahaan' ? 'perusahaan' : 'karyawan',
-    joinDate: $('eJoin').value, endDate: status === 'pkwt' ? $('eEnd').value : '', exitDate: $('eExit').value,
-    wage: parseMoney($('eWage').value), allow: parseMoney($('eAllow').value), bpjsTk: $('eTk').checked, bpjsKes: $('eKes').checked};
-  Object.entries(EMP_TEXT).forEach(([el, k]) => data[k] = $(el).value.trim().slice(0, 120));
+  const err = DLG.empError(name, status);
+  if (err) return fail(err);
+  const data = DLG.empData(status);
   if ((belowMin(data) || belowFloor(data)) && !confirm(`Upah ${data.name} ${rp(empWage(data))} di bawah batas yang diatur di tab Aturan. Tetap simpan?`)) return fail('Dibatalkan');
-  // Rincian pribadi dan upah tidak ditulis ke jejak audit, karena jejak audit terbaca semua anggota
-  if (editingEmp) {
-    Object.assign(editingEmp, data);
-    log('ubah', 'karyawan', editingEmp.id, `${data.name} · ${EMP_STATUS[status]}`);
-  } else {
-    const e = {id: uid(), created: Date.now(), ...data};
-    state.employees.push(e);
-    log('tambah', 'karyawan', e.id, `${data.name} · ${EMP_STATUS[status]}`);
-  }
+  DLG.empStore(data, status);
   save(); toast('Data karyawan tersimpan');
 };
 $('btnDeleteEmp').onclick = () => {
@@ -3914,6 +4178,34 @@ function askUsername() {
   });
 }
 
+Object.assign(DLG, {
+  // Nama pengguna akun: dari server, atau yang tersimpan saat offline, atau ditanyakan; null bila dibatalkan
+  async accUsername(user) {
+    let username;
+    const unameKey = KEY + ':uname:' + user.uid;
+    try { username = await Cloud.getUsername(); } catch { username = localStorage.getItem(unameKey); } // offline: pakai username yang tersimpan
+    if (!username && user.email?.endsWith('@pengguna.invalid')) username = user.email.split('@')[0];
+    if (!username) {
+      username = await askUsername();
+      if (username === null) return null;
+    }
+    try { localStorage.setItem(unameKey, username); } catch { /* penyimpanan peramban tidak tersedia (mode privat/kuota penuh): lanjut tanpa menyimpan */ }
+    return username;
+  },
+  // Data akun dari server bila lebih baru; mengembalikan apakah server terjangkau
+  async accPull() {
+    let remote = null, reachable = true;
+    try { remote = await Cloud.pull(); } catch { reachable = false; }
+    syncBase = remote ? remote.updatedAt : null;
+    const localRaw = localStorage.getItem(storeKey), lm = readMeta();
+    if (remote && (!localRaw || remote.updatedAt > lm.updatedAt)) {
+      localStorage.setItem(storeKey, remote.payload); writeMeta(remote.updatedAt);
+    }
+    cloudReachable = reachable; // data tanpa akun digabung di start(), setelah data akun terbuka
+    dirty = !!localStorage.getItem(storeKey) && (!remote || readMeta().updatedAt > remote.updatedAt);
+    return reachable;
+  },
+});
 async function openAccount(user) {
   cloudUser = user;
   // Dibuka lagi tanpa internet setelah lebih dari 1 jam: data tidak dibuka sama sekali sampai ada koneksi
@@ -3923,29 +4215,13 @@ async function openAccount(user) {
   localStorage.setItem(LAST_UID_KEY, user.uid);
   localStorage.removeItem(MODE_KEY);
   $('authMsg').textContent = 'Memuat data akun…';
-  let username;
-  const unameKey = KEY + ':uname:' + user.uid;
-  try { username = await Cloud.getUsername(); } catch { username = localStorage.getItem(unameKey); } // offline: pakai username yang tersimpan
-  if (!username && user.email?.endsWith('@pengguna.invalid')) username = user.email.split('@')[0];
-  if (!username) {
-    username = await askUsername();
-    if (username === null) { await Cloud.signOut(); cloudUser = null; return showAuth(); }
-  }
-  try { localStorage.setItem(unameKey, username); } catch { /* penyimpanan peramban tidak tersedia (mode privat/kuota penuh): lanjut tanpa menyimpan */ }
+  const username = await DLG.accUsername(user);
+  if (username === null) { await Cloud.signOut(); cloudUser = null; return showAuth(); }
   cloudInfo = {username, email: user.email, google: user.providerData.some(p => p.providerId === 'google.com')};
   const co = await openCompany();
   if (co === 'offline-kosong') return showAuth('Data perusahaan belum tersimpan di perangkat ini. Sambungkan internet, lalu buka aplikasi sekali agar datanya tersalin; setelah itu aplikasi bisa dipakai offline.');
   if (co) return;
-
-  let remote = null, reachable = true;
-  try { remote = await Cloud.pull(); } catch { reachable = false; }
-  syncBase = remote ? remote.updatedAt : null;
-  const localRaw = localStorage.getItem(storeKey), lm = readMeta();
-  if (remote && (!localRaw || remote.updatedAt > lm.updatedAt)) {
-    localStorage.setItem(storeKey, remote.payload); writeMeta(remote.updatedAt);
-  }
-  cloudReachable = reachable; // data tanpa akun digabung di start(), setelah data akun terbuka
-  dirty = !!localStorage.getItem(storeKey) && (!remote || readMeta().updatedAt > remote.updatedAt);
+  const reachable = await DLG.accPull();
   setSync(reachable ? 'Tersinkron dengan server' : 'Tidak terhubung ke server — perubahan disinkron saat online.');
   Cloud.watch(applyRemote);
   openStore(storeKey);
