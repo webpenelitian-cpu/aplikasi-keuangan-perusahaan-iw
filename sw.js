@@ -1,6 +1,6 @@
 // Service worker: aplikasi tetap terbuka tanpa internet.
-// Naikkan versi CACHE setiap kali file aplikasi diperbarui.
-const CACHE = 'keuangan-umkm-v55';
+// CACHE diturunkan otomatis dari isi aset (tests/alat/sw-versi.js, dijalankan terbitkan.ps1); jangan diubah manual.
+const CACHE = 'keuangan-umkm-v56-8d9f8063358e';
 const ASSETS = [
   './', './index.html', './app.js', './erp.js', './unggah.js', './panduan.js', './cloud.js', './firebase-config.js', './manifest.webmanifest',
   './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png', './icons/apple-touch-icon.png', './icons/logo-gmj.png',
@@ -23,7 +23,8 @@ const OPTIONAL = ['pimpinan', 'keuangan', 'penjualan', 'gudang', 'sdm', 'hanya-l
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(async c => {
-    await c.addAll(ASSETS);
+    // cache: 'reload' = ambil langsung dari server, bukan dari cache HTTP peramban (GitHub Pages max-age 600 bisa menahan versi lama)
+    await c.addAll(ASSETS.map(u => new Request(u, {cache: 'reload'})));
     await Promise.all(SDK_FILES.map(u => fetch(u, {mode: 'cors'}).then(async r => r.ok && await sdkGenuine(r, u) ? c.put(u, r) : null).catch(() => {})));
     await Promise.all(OPTIONAL.map(u => fetch(u).then(r => r.status === 200 ? c.put(u, r) : null).catch(() => {})));
   }));
