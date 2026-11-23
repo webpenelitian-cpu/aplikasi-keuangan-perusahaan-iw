@@ -3069,7 +3069,9 @@ function postTradeCredit(tx, debt, data) {
 }
 $('btnCancelTrade').onclick = () => $('tradeDialog').close();
 $('tCust').addEventListener('change', () => { const c = state.customers.find(x => x.name === $('tCust').value.trim()); if (c) { $('tCustAddr').value ||= c.address; $('tCustNpwp').value ||= c.npwp; $('tWapu').checked = c.wapu; $('tWapu').onchange(); } });
-$('tradeDialog').addEventListener('close', () => { tradeSrc = null; });
+// Event close dikirim pada frame berikutnya: bila dialog sudah dibuka lagi (mis. 'Terima barang' dari PO), event yang basi
+// tidak boleh menghapus sumber dokumen milik dialog yang baru (uji regresi di uji-erp.js, flake 2026-11-23)
+$('tradeDialog').addEventListener('close', () => { if (!$('tradeDialog').open) tradeSrc = null; });
 // Pesan galat isian jual/beli, atau '' bila sah (urutan = urutan pesan yang tampil)
 Object.assign(DLG, {
   tradeError(d) {
