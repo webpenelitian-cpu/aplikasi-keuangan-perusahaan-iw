@@ -152,6 +152,7 @@ dialog{background:var(--panel)}
 .voucher td{border-bottom:1px solid var(--line);padding:9px 10px}.voucher td:first-child{width:160px;color:var(--muted)}
 .sign.three{grid-template-columns:1fr 1fr 1fr}
 .tline{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,.8fr) minmax(0,1.1fr) auto;gap:6px;margin-bottom:6px}
+.tline .tl-note{grid-column:1/-1}
 .tsum{background:var(--soft);border-radius:8px;padding:10px 12px;margin-top:10px;font-size:13px}
 .prow{border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:12px}
 .pin{grid-template-columns:repeat(auto-fit,minmax(130px,1fr))}
@@ -181,6 +182,31 @@ dialog.big{width:min(900px,96vw)}
 .inv-sign{display:flex;justify-content:flex-end;margin-top:22px;text-align:center}
 .inv-stamp{width:74px;height:50px;border:1px dashed #9fb0bf;color:#7a8896;font-size:10px;display:flex;align-items:center;justify-content:center;margin:8px auto}
 .inv-foot{margin-top:18px;padding-top:8px;border-top:1px solid #d3dce1;font-size:10.5px;color:#566878;text-align:center}
+/* Invoice penjualan (format disetujui pengguna, P-0094) */
+.inv2{color:#1d2530;font-size:13px;line-height:1.45;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.inv2-head{display:flex;justify-content:space-between;align-items:center;gap:20px;border-bottom:2px solid #1d4e89;padding-bottom:10px}
+.inv2-co{display:flex;gap:12px;align-items:center}.inv2-co b{font-size:15px}
+.inv2-title{text-align:right;color:#555}.inv2-title h1{margin:0;font-size:28px;color:#1d4e89;letter-spacing:2px;font-weight:700}
+.inv2-status{display:inline-block;margin:3px 0;padding:1px 8px;border:1.5px solid #c0392b;color:#c0392b;font-weight:700;font-size:11px;letter-spacing:.5px;border-radius:3px}
+.inv2-status.lunas{border-color:#1d7447;color:#1d7447}
+.inv2-bank{margin-top:12px;padding:9px 12px;border:1px solid #c9d6e6;border-radius:6px;background:#f6f9fc;line-height:1.55}
+.inv2-two{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin:18px 0}
+.inv2-lbl{color:#666;font-size:11px;text-transform:uppercase;letter-spacing:.5px}
+.inv2-small{color:#777;font-size:11px}
+.inv2 table{width:100%;border-collapse:collapse;margin-top:6px}
+.inv2 th{background:#eef3f9;color:#1d2530;text-align:left;padding:7px 8px;font-size:12px;border-bottom:1px solid #c9d6e6;position:static}
+.inv2 td{padding:7px 8px;border-bottom:1px solid #e6e9ee;vertical-align:top}
+.inv2 .rp{text-align:right;white-space:nowrap}
+.inv2 tr.inv2-total td{font-weight:700;font-size:15px;border-top:2px solid #1d4e89;border-bottom:0}
+.inv2-ket{font-size:12px;color:#444;margin-top:18px;line-height:1.5}
+.inv2-bottom{display:flex;justify-content:space-between;align-items:flex-end;gap:20px;margin-top:28px}
+.inv2-qr{text-align:center}.inv2-qr img{width:30mm;height:30mm}
+.inv2-sign{width:220px;margin-left:auto;text-align:center}
+.inv2-sigbox{height:22mm;display:flex;align-items:flex-end;justify-content:center;position:relative}
+/* Stempel di sisi kiri TTD, menimpa ±1/3 bagian kiri tanda tangan, opak di atasnya; nama & jabatan tidak tertutup */
+.inv2-stempel{position:absolute;left:-2mm;top:-4mm;width:27mm;height:27mm;object-fit:contain;transform:rotate(-8deg);opacity:1;z-index:3}
+.inv2-ttd{height:20mm;max-width:100%;object-fit:contain;position:relative;z-index:1}
+.inv2-garis{border-top:1px solid #333}
 nav .ns{display:none}
 [hidden]{display:none!important}
 .kpi{grid-template-columns:repeat(3,minmax(0,1fr))}@media(min-width:1150px){.kpi{grid-template-columns:repeat(6,minmax(0,1fr))}}.kpi .stat .value{font-size:19px}
@@ -426,8 +452,8 @@ body[data-role=viewer] #btnAdd,body[data-role=viewer] #btnPerantara,body[data-ro
   body.print-voucher #printArea{display:block}
 }
 </style>
-<script src="app.js?v=68247d28a0" defer></script>
-<script src="erp.js?v=ede918b18b" defer></script>
+<script src="app.js?v=2410e9564e" defer></script>
+<script src="erp.js?v=fe04cd3998" defer></script>
 <script src="unggah.js?v=17f338c5f2" defer></script>
 <script src="panduan.js?v=b0fb457f44" defer></script>
 </head>
@@ -925,8 +951,13 @@ body[data-role=viewer] #btnAdd,body[data-role=viewer] #btnPerantara,body[data-ro
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <label class="btn">Unggah logo<input type="file" id="logoFile" accept="image/png,image/jpeg,image/webp" hidden></label>
             <button class="btn danger" id="btnLogoRemove">Hapus logo</button>
+            <label class="btn">Unggah tanda tangan<input type="file" id="signFile" accept="image/png,image/jpeg,image/webp" hidden></label>
+            <button class="btn danger" id="btnSignRemove">Hapus tanda tangan</button>
+            <label class="btn">Unggah stempel<input type="file" id="stampFile" accept="image/png,image/jpeg,image/webp" hidden></label>
+            <button class="btn danger" id="btnStampRemove">Hapus stempel</button>
           </div>
           <div class="muted" style="font-size:12px;flex-basis:100%">PNG, JPG, atau WebP. Gambar otomatis diperkecil dan hanya disimpan di perangkat ini. Tanpa logo, dipakai inisial nama perusahaan.</div>
+          <div class="muted" style="font-size:12px;flex-basis:100%"><span id="signStatus"></span>. Tanda tangan &amp; stempel hanya dicetak di invoice penjualan yang dicentang "Bubuhkan tanda tangan &amp; stempel", dan tidak ditampilkan di layar lain.</div>
         </div>
         <div class="form-grid">
           <label class="f wide">Nama perusahaan<input id="pName" placeholder="mis. PT Contoh Sejahtera"></label>
@@ -1139,6 +1170,11 @@ body[data-role=viewer] #btnAdd,body[data-role=viewer] #btnPerantara,body[data-ro
         <label class="check"><input type="checkbox" id="tWapu">Pembeli WAPU (instansi pemerintah, BUMN, atau badan yang ditunjuk)</label>
         <select id="tWapuKind" aria-label="Jenis pemungut"><option value="other">Pemungut selain instansi pemerintah</option><option value="gov">Instansi pemerintah</option></select>
         <label class="check"><input type="checkbox" id="tCut">Pembeli memotong PPh</label>
+      </div>
+      <div id="tInvWrap" class="form-grid" style="margin-top:10px">
+        <label class="f wide">Perihal invoice (opsional)<input id="tSubject" maxlength="200"></label>
+        <label class="f wide">Teks QR di invoice (opsional, mis. data tiket)<textarea id="tQr" rows="2" maxlength="600"></textarea></label>
+        <label class="check wide"><input type="checkbox" id="tSign">Bubuhkan tanda tangan &amp; stempel saat cetak invoice</label>
       </div>
       <div class="tsum" id="tSummary"></div>
       <div id="tReturns"></div>

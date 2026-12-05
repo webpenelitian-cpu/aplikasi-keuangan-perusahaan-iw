@@ -1,0 +1,5 @@
+Pustaka pihak ketiga yang disalin ke folder ini (daftar periksa keamanan Pusat Pantau, bagian 7).
+Integritas: SHA256SUMS.txt. Kemutakhiran dicek agen pusat-pembaruan.
+
+bwip-js-min.js   bwip-js 4.5.1   MIT   sumber: npm bwip-js (github.com/metafloor/bwip-js), disalin dari qr-tiket-pesawat\vendor (SHA-256 sama)   lisensi: LICENSE-bwip-js.txt
+Dipakai: QR opsional di cetak invoice penjualan (app.js DLG.loadQr), dimuat hanya bila invoice memuat teks QR.

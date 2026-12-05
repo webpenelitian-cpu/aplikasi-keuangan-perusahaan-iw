@@ -21,6 +21,7 @@ const TYPE_LABEL = {in:'Pemasukan', out:'Pengeluaran', transfer:'Mutasi'};
 // Penomoran bukti kas yang lazim: BKM penerimaan, BKK pengeluaran, BM mutasi antarrekening
 const REF_PREFIX = {in:'BKM', out:'BKK', transfer:'BM'};
 const LOGO_MAX_PX = 256;
+const SIGN_MAX_PX = 480, SIGN_MAX_LEN = 150000; // TTD/stempel invoice: total profil tetap di bawah batas 1 MB dokumen server
 const LOGO_RE = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
 // Identitas merek PT GM Musara Jaya (publik). Data legal dan kontak (NPWP, NIB, alamat, telepon, email, rekening)
 // sengaja TIDAK ditanam di kode: diisi di Atur → Profil perusahaan dan tersimpan privat di akun.
@@ -112,6 +113,7 @@ const PROFILE = {
   preparedName: '', preparedTitle: 'Bagian Keuangan',
   checkedName: '', checkedTitle: 'Pimpinan',
   pphRate: 0.5, entity: 'ptp', taxYear: '', basis: 'akrual', bankInfo: '', invoiceNote: '', nitku: '',
+  signImg: '', stampImg: '', // tanda tangan & stempel invoice: hanya di penyimpanan pengguna, tidak pernah di kode/repo
   revGoods: '4-101', revSvc: '4-102',
 };
 
@@ -280,7 +282,15 @@ function sanitizeTax(h) {
   for (const k of ['dppNum', 'dppDen']) r[k] = +h[k] > 0 && +h[k] <= 1000 ? +h[k] : TAX[k];
   return r;
 }
-const cleanLine = l => ({itemId: cleanId(l?.itemId), qty: cleanQty(l?.qty), price: Math.abs(cleanNum(l?.price))});
+const cleanLine = l => ({itemId: cleanId(l?.itemId), qty: cleanQty(l?.qty), price: Math.abs(cleanNum(l?.price)), ...(cleanStr(l?.note, 300).trim() ? {note: cleanStr(l.note, 300).trim()} : {})});
+// Isian invoice opsional pada penjualan: hanya disimpan bila diisi, agar catatan lama tetap identik
+const invExtra = o => {
+  const r = {}, s = cleanStr(o?.subject, 200).trim(), q = cleanStr(o?.qrText, 600).trim();
+  if (s) r.subject = s;
+  if (q) r.qrText = q;
+  if (o?.sign === true) r.sign = true;
+  return r;
+};
 function cleanPayLine(l) {
   const o = obj(l), n = k => cleanNum(o[k]);
   return {empId: cleanId(o.empId), name: cleanStr(o.name, 120), title: cleanStr(o.title, 120), ptkp: oneOf(PTKP, o.ptkp, 'TK/0'),
@@ -295,6 +305,8 @@ const profileRev = (v, k) => /^[45]-\d{3}$/.test(String(v ?? '')) ? String(v) : 
 const PROFILE_CLEAN = {
   pphRate: v => Number.isFinite(+v) && +v >= 0 && +v <= 100 ? +v : PROFILE.pphRate,
   logo: v => typeof v === 'string' && v.length < 400000 && LOGO_RE.test(v) ? v : '',
+  signImg: v => typeof v === 'string' && v.length <= SIGN_MAX_LEN && LOGO_RE.test(v) ? v : '',
+  stampImg: v => typeof v === 'string' && v.length <= SIGN_MAX_LEN && LOGO_RE.test(v) ? v : '',
   entity: v => oneOf(ENTITY, v, PROFILE.entity),
   basis: v => pick(v, 'kas', 'akrual'),
   taxYear: v => /^(19|20)\d{2}$/.test(String(v ?? '')) ? String(v) : '',
@@ -332,14 +344,16 @@ const CLEAN = {
   email: cleanStr(o.email, 120), address: cleanStr(o.address, 300), npwp: cleanStr(o.npwp, 30), bank: cleanStr(o.bank, 120),
   terms: absNum(o.terms), note: cleanStr(o.note, 300), pkp: o.pkp === true, wapu: o.wapu === true, noPph: o.noPph === true}; },
   pphPart(x) { const o = obj(x); return {code: oneOf(PPH_LABEL, o.code, '23'), base: absNum(o.base), rate: cleanPct(o.rate, 0), amt: absNum(o.amt)}; },
-  trade(t) { const o = obj(t); return {id: cleanId(o.id), created: cleanNum(o.created), kind: pick(o.kind, 'purchase', 'sale'),
+  // Rincian baris dan isian invoice hanya milik penjualan; pembelian tidak pernah membawanya
+  tradeLine(l, sale) { const x = cleanLine(l); if (!sale) delete x.note; return x; },
+  trade(t) { const o = obj(t), sale = pick(o.kind, 'purchase', 'sale') === 'sale'; return {id: cleanId(o.id), created: cleanNum(o.created), kind: pick(o.kind, 'purchase', 'sale'),
   date: cleanDate(o.date), ref: cleanStr(o.ref, 40), vendorId: optId(o.vendorId), party: cleanStr(o.party, 120),
-  lines: list(o.lines).map(cleanLine).filter(l => l.itemId && l.qty > 0), discount: absNum(o.discount), extra: absNum(o.extra),
+  lines: list(o.lines).map(l => CLEAN.tradeLine(l, sale)).filter(l => l.itemId && l.qty > 0), discount: absNum(o.discount), extra: absNum(o.extra),
   pay: pick(o.pay, 'credit', 'cash'), accountId: optId(o.accountId), due: cleanDate(o.due), desc: cleanStr(o.desc),
   ppn: absNum(o.ppn), pph: absNum(o.pph), wapu: o.wapu === true, wapuKind: pick(o.wapuKind, 'gov', 'other'), cut: o.cut === true, ppnCredit: o.ppnCredit === true,
   pphParts: list(o.pphParts).map(CLEAN.pphPart),
   srcId: optId(o.srcId), whId: optId(o.whId), salesId: optId(o.salesId),
-  fpNo: cleanStr(o.fpNo, 40), fpDate: cleanDate(o.fpDate), poNo: cleanStr(o.poNo, 60), custAddr: cleanStr(o.custAddr, 300), custNpwp: cleanStr(o.custNpwp, 30)}; },
+  fpNo: cleanStr(o.fpNo, 40), fpDate: cleanDate(o.fpDate), poNo: cleanStr(o.poNo, 60), custAddr: cleanStr(o.custAddr, 300), custNpwp: cleanStr(o.custNpwp, 30), ...(sale ? invExtra(o) : {})}; },
   retLine(l) { const o = obj(l); return {idx: absNum(o.idx), itemId: cleanId(o.itemId), qty: cleanQty(o.qty)}; },
   return(r) { const o = obj(r); return {id: cleanId(o.id), created: cleanNum(o.created), kind: pick(o.kind, 'purchase', 'sale'), origId: cleanId(o.origId),
   date: cleanDate(o.date), ref: cleanStr(o.ref, 40), lines: list(o.lines).map(CLEAN.retLine).filter(l => l.itemId && l.qty > 0),
@@ -720,7 +734,7 @@ const MERGE = {
       lines: p.lines.map(l => ({...l, empId: empMap.get(l.empId) ?? l.empId}))});
     c.stats.payrolls++;
   },
-  COMPANY_KEYS: ['name', 'tagline', 'logo', 'address', 'npwp', 'nib', 'phone', 'email', 'preparedName', 'checkedName', 'taxYear', 'bankInfo', 'invoiceNote'],
+  COMPANY_KEYS: ['name', 'tagline', 'logo', 'signImg', 'stampImg', 'address', 'npwp', 'nib', 'phone', 'email', 'preparedName', 'checkedName', 'taxYear', 'bankInfo', 'invoiceNote'],
   company(S, L) {
     for (const k of MERGE.COMPANY_KEYS) if (!S.company[k] && L.company[k]) S.company[k] = L.company[k];
   },
@@ -2184,6 +2198,10 @@ function renderSettings() {
   const c = state.company;
   $('logoPreview').replaceChildren(logoEl(64));
   $('btnLogoRemove').style.display = c.logo ? '' : 'none';
+  // TTD & stempel tidak ditampilkan di layar (hanya status); gambarnya hanya muncul di cetak invoice yang dicentang
+  $('signStatus').textContent = `Tanda tangan: ${c.signImg ? 'terpasang' : 'belum ada'} · Stempel: ${c.stampImg ? 'terpasang' : 'belum ada'}`;
+  $('btnSignRemove').style.display = c.signImg ? '' : 'none';
+  $('btnStampRemove').style.display = c.stampImg ? '' : 'none';
   Object.entries(PROFILE_FIELDS).forEach(([id, k]) => {
     if (document.activeElement !== $(id)) $(id).value = k === 'pphRate' ? String(c[k]).replace('.', ',') : c[k] ?? '';
   });
@@ -2266,6 +2284,39 @@ $('logoFile').onchange = e => {
   reader.readAsDataURL(f);
 };
 $('btnLogoRemove').onclick = () => { state.company.logo = ''; save(); toast('Logo dihapus'); };
+// Tanda tangan & stempel invoice: digambar ulang lewat canvas (maks. 480 px, metadata/isi tersembunyi hilang), selalu PNG
+// berlatar transparan; bila terlalu besar diperkecil bertahap (stempel dicetak opak di atas TTD, jadi latar putih tidak boleh).
+Object.assign(DLG, {
+  signUrl(img) {
+    for (const px of [SIGN_MAX_PX, 400, 320, 240]) {
+      const scale = Math.min(1, px / Math.max(img.width, img.height)), cv = document.createElement('canvas');
+      cv.width = Math.max(1, Math.round(img.width * scale)); cv.height = Math.max(1, Math.round(img.height * scale));
+      cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+      const png = cv.toDataURL('image/png');
+      if (LOGO_RE.test(png) && png.length <= SIGN_MAX_LEN) return png;
+    }
+    return '';
+  },
+  signUpload(key, label, e) {
+    const f = e.target.files[0]; e.target.value = '';
+    if (!f) return;
+    if (!/^image\/(png|jpeg|webp)$/.test(f.type)) return toast('Gunakan gambar PNG, JPG, atau WebP');
+    if (f.size > 5 * 1024 * 1024) return toast('Ukuran gambar maksimal 5 MB');
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => { const url = DLG.signUrl(img); if (!url) return toast(label + ' tidak bisa dipakai (terlalu besar)'); state.company[key] = url; log('ubah', 'profil', '', label + ' invoice diperbarui'); save(); toast(label + ' disimpan'); };
+      img.onerror = () => toast('File gambar tidak valid');
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(f);
+  },
+  signRemove(key, label) { state.company[key] = ''; log('ubah', 'profil', '', label + ' invoice dihapus'); save(); toast(label + ' dihapus'); },
+});
+$('signFile').onchange = e => DLG.signUpload('signImg', 'Tanda tangan', e);
+$('stampFile').onchange = e => DLG.signUpload('stampImg', 'Stempel', e);
+$('btnSignRemove').onclick = () => DLG.signRemove('signImg', 'Tanda tangan');
+$('btnStampRemove').onclick = () => DLG.signRemove('stampImg', 'Stempel');
 moneyInput($('newAccOpen'));
 $('btnAddAcc').onclick = () => {
   const name = $('newAccName').value.trim().slice(0, 120); if (!name) return toast('Isi nama akun');
@@ -2889,7 +2940,7 @@ function setTradeKind(k) {
   $('tCustWrap').style.display = k === 'sale' ? '' : 'none';
   $('tVendorWrap').style.display = k === 'sale' ? 'none' : '';
   $('tExtraWrap').style.display = k === 'sale' ? 'none' : '';
-  ['tAddrWrap', 'tCustNpwpWrap', 'tPoWrap'].forEach(id => $(id).style.display = k === 'sale' ? '' : 'none');
+  ['tAddrWrap', 'tCustNpwpWrap', 'tPoWrap', 'tInvWrap'].forEach(id => $(id).style.display = k === 'sale' ? '' : 'none');
   $('tSaleTax').style.display = k === 'sale' ? 'flex' : 'none';
   $('tAccLabel').textContent = k === 'sale' ? 'Masuk ke akun' : 'Dibayar dari akun';
   if ($('tRef').dataset.auto === '1') refreshTradeRef();
@@ -2907,24 +2958,35 @@ function renderTradeLines() {
     el('select', {class: 'tl-item', 'aria-label': 'Barang'}, el('option', {value: ''}, 'Pilih…'), opts()),
     el('input', {class: 'tl-qty', inputmode: 'decimal', placeholder: 'Jumlah', 'aria-label': 'Jumlah', value: l.qty ? String(l.qty).replace('.', ',') : ''}),
     el('input', {class: 'tl-price', inputmode: 'numeric', placeholder: tradeKind === 'sale' ? 'Harga jual' : 'Harga beli', 'aria-label': 'Harga', value: l.price ? l.price.toLocaleString('id-ID') : ''}),
-    el('button', {type: 'button', class: 'btn sm danger', 'data-act': 'delLine', 'data-id': n, 'aria-label': 'Hapus baris'}, '✕'))));
+    el('button', {type: 'button', class: 'btn sm danger', 'data-act': 'delLine', 'data-id': n, 'aria-label': 'Hapus baris'}, '✕'),
+    tradeKind === 'sale' ? el('input', {class: 'tl-note', maxlength: 300, 'aria-label': 'Rincian di invoice', placeholder: 'Rincian di invoice (opsional, mis. no. penerbangan, PNR, no. tiket)', value: l.note || ''}) : null)));
   $('tLines').querySelectorAll('.tline').forEach((row, n) => { row.querySelector('.tl-item').value = tradeLines[n].itemId || ''; });
   tradeSummaryBox();
 }
 // Isian jual/beli dibaca per kelompok; urutan kunci objek sama dengan sebelumnya (data tersimpan identik)
 Object.assign(DLG, {
   tradeHead: () => ({kind: tradeKind, date: $('tDate').value, ref: $('tRef').value.trim().slice(0, 40),
-    lines: tradeLines.filter(l => l.itemId && l.qty > 0).map(l => ({...l})), discount: parseMoney($('tDiscount').value),
+    lines: tradeLines.filter(l => l.itemId && l.qty > 0).map(DLG.tradeLineCopy), discount: parseMoney($('tDiscount').value),
     extra: tradeKind === 'purchase' ? parseMoney($('tExtra').value) : 0, pay: $('tPay').value === 'credit' ? 'credit' : 'cash'}),
   tradeParty: () => ({vendorId: tradeKind === 'purchase' ? $('tVendor').value || null : null, party: tradeKind === 'sale' ? $('tCust').value.trim().slice(0, 120) : '',
     accountId: $('tPay').value === 'credit' ? null : $('tAcc').value, due: $('tPay').value === 'credit' ? $('tDue').value : '', desc: $('tDesc').value.trim().slice(0, 500)}),
   tradeMeta: () => ({srcId: editingTrade?.srcId || tradeSrc?.srcId || null, whId: $('tWh').value || null, salesId: tradeKind === 'sale' ? $('tSales').value || null : null,
     wapu: tradeKind === 'sale' && $('tWapu').checked}),
+  // Salinan baris: rincian invoice dibersihkan, dan hanya disimpan pada penjualan bila diisi
+  tradeLineCopy(l) {
+    const x = {...l}, note = tradeKind === 'sale' ? String(x.note ?? '').trim().slice(0, 300) : '';
+    if (note) x.note = note; else delete x.note;
+    return x;
+  },
+  INV_KEYS: ['subject', 'qrText', 'sign'],
+  tradeInvoice: () => (tradeKind === 'sale' ? invExtra({subject: $('tSubject').value, qrText: $('tQr').value, sign: $('tSign').checked}) : {}),
   tradeTax: () => ({wapuKind: $('tWapuKind').value === 'gov' ? 'gov' : 'other', cut: tradeKind === 'sale' && $('tCut').checked, fpNo: $('tFpNo').value.trim().slice(0, 40), fpDate: $('tFpDate').value,
     poNo: tradeKind === 'sale' ? $('tPo').value.trim().slice(0, 60) : '', custAddr: tradeKind === 'sale' ? $('tCustAddr').value.trim().slice(0, 300) : '', custNpwp: tradeKind === 'sale' ? $('tCustNpwp').value.trim().slice(0, 30) : ''}),
 });
 function tradeDraft() {
-  const d = {...(editingTrade || {id: 'draft', created: Date.now()}), ...DLG.tradeHead(), ...DLG.tradeParty(), ...DLG.tradeMeta(), ...DLG.tradeTax()};
+  const inv = DLG.tradeInvoice();
+  const d = {...(editingTrade || {id: 'draft', created: Date.now()}), ...DLG.tradeHead(), ...DLG.tradeParty(), ...DLG.tradeMeta(), ...DLG.tradeTax(), ...inv};
+  DLG.INV_KEYS.forEach(k => { if (!(k in inv)) delete d[k]; });
   return Object.assign(d, taxCalc(d));
 }
 function tradeSummaryBox() {
@@ -2951,6 +3013,7 @@ $('tLines').addEventListener('input', e => {
     if (price && !l.price) { l.price = price; row.querySelector('.tl-price').value = price.toLocaleString('id-ID'); }
   } else if (e.target.classList.contains('tl-qty')) l.qty = parseQty(e.target.value);
   else if (e.target.classList.contains('tl-price')) { l.price = parseMoney(e.target.value); e.target.value = l.price ? l.price.toLocaleString('id-ID') : ''; }
+  else if (e.target.classList.contains('tl-note')) l.note = e.target.value.slice(0, 300);
   tradeSummaryBox();
 });
 ['tDiscount', 'tExtra'].forEach(id => { moneyInput($(id)); $(id).addEventListener('input', tradeSummaryBox); });
@@ -3004,6 +3067,7 @@ Object.assign(DLG, {
     $('tPo').value = t.poNo || ''; $('tCustAddr').value = t.custAddr || ''; $('tCustNpwp').value = t.custNpwp || '';
     $('tDiscount').value = t.discount ? t.discount.toLocaleString('id-ID') : '';
     $('tExtra').value = t.extra ? t.extra.toLocaleString('id-ID') : '';
+    $('tSubject').value = t.subject || ''; $('tQr').value = t.qrText || ''; $('tSign').checked = !!t.sign;
   },
   tradeSource(t) {
     $('custList').replaceChildren(...[...new Set([...state.customers.map(x => x.name), ...state.trades.filter(x => x.kind === 'sale' && x.party).map(x => x.party)])].map(p => el('option', {value: p})));
@@ -3104,6 +3168,7 @@ Object.assign(DLG, {
   tradeStore(cand, id) {
     if (editingTrade) {
       const before = tradeSummary(editingTrade);
+      DLG.INV_KEYS.forEach(k => { if (!(k in cand)) delete editingTrade[k]; });
       Object.assign(editingTrade, cand);
       postTrade(editingTrade);
       log('ubah', 'jual beli', id, `${before} ⇒ ${tradeSummary(editingTrade)}`);
@@ -3380,65 +3445,119 @@ $('btnSetorPot').onclick = () => setorPajak(ACC_PPH_POT, 'PPh potput');
 $('btnSetorWapu').onclick = () => setorPajak(ACC_PPN_WAPU, 'PPN WAPU');
 
 /* Invoice: susunan baku penagihan B2B: identitas penjual & pembeli, nomor dan tanggal, rincian, pajak, jumlah terhutang, cara bayar, tanda tangan */
-// Invoice cetak: angka dan tiap bagian dirakit fungsi kecil (isi sama dengan sebelumnya)
+// Invoice cetak (format disetujui pengguna, P-0094): kepala bergaris merek, Ditagihkan kepada | Perihal, tabel No./Uraian/Jumlah
+// dengan rincian kecil per pos, TOTAL - Dibayar (tiap pelunasan) = KEKURANGAN, terbilang, QR opsional, TTD & stempel bila dicentang
 Object.assign(DLG, {
   invNums(t) {
-    const debt = tradeDebt(t), total = tradeTotal(t), gross = total + t.ppn, retAmt = retOf(t).reduce((s, r) => s + retPay(r), 0), due = tradePay(t) - retAmt;
-    const remain = debt ? Math.max(0, remainOf(debt)) : 0, paid = !debt || remain <= 0, sub = t.lines.reduce((s, l) => s + l.qty * l.price, 0);
-    return {debt, total, gross, retAmt, due, remain, paid, sub};
+    const debt = tradeDebt(t), total = tradeTotal(t), retAmt = retOf(t).reduce((s, r) => s + retPay(r), 0), due = tradePay(t) - retAmt;
+    return {debt, total, retAmt, due};
   },
-  invRow: (a, b, neg) => el('tr', null, el('td', null, a), el('td', null, neg ? '(' + rp(b) + ')' : rp(b))),
-  invTop(t, paid) {
+  // Pelunasan yang terhubung ke invoice: pembayaran piutangnya (kredit) atau transaksi kas penjualannya (tunai)
+  invPays(t) {
+    const debt = tradeDebt(t), list = debt ? debtTx(debt) : state.tx.filter(x => x.tradeId === t.id);
+    return list.slice().sort((x, y) => cmpText(x.date, y.date)).map(x => ({date: x.date, how: accName(x.accountId), ref: x.ref, amt: x.amount}));
+  },
+  inv2Head(t, st) {
     const c = state.company;
-    const meta = [c.address, c.phone, c.email].filter(Boolean).join(' · ');
-    const ids = [c.npwp && 'NPWP ' + c.npwp, c.nib && 'NIB ' + c.nib].filter(Boolean).join(' · ');
-    return el('div', {class: 'inv-top'},
-      el('div', {class: 'inv-co'}, logoEl(56), el('div', null, el('b', null, c.name || 'Nama Perusahaan'), c.tagline ? [el('i', null, c.tagline), el('br')] : null, meta, ids ? [el('br'), ids] : null)),
-      el('div', {class: 'inv-title'}, el('h1', null, 'INVOICE'), el('div', null, el('b', null, t.ref)), el('span', {class: 'inv-status ' + (paid ? 'paid' : 'due')}, paid ? 'LUNAS' : 'BELUM LUNAS')));
+    return el('div', {class: 'inv2-head'},
+      el('div', {class: 'inv2-co'}, logoEl(56), el('div', null, el('b', null, c.name || 'Nama Perusahaan'), DLG.inv2Contact(c))),
+      el('div', {class: 'inv2-title'}, el('h1', null, 'INVOICE'), el('div', null, 'No.: ', el('b', null, t.ref)), DLG.inv2Status(st), el('div', null, 'Tanggal: ' + fmtDate(t.date))));
   },
-  invMeta(t) {
-    const kv = [['Tanggal', fmtDate(t.date)], ['Jatuh tempo', t.pay === 'credit' ? (t.due ? fmtDate(t.due) : 'Sesuai kesepakatan') : 'Saat diterima'], ['No. PO / kontrak', t.poNo], ['No. faktur pajak', t.fpNo]].filter(x => x[1]);
-    return el('div', {class: 'inv-meta'},
-      el('div', null, el('div', {class: 'inv-lbl'}, 'Ditagihkan kepada'), el('b', null, partyOf(t)), t.custAddr ? [el('br'), t.custAddr] : null, t.custNpwp ? [el('br'), 'NPWP ' + t.custNpwp] : null),
-      tblC('inv-kv', kv.map(([a, b]) => el('tr', null, el('td', null, a), el('td', null, b)))));
+  inv2Contact(c) {
+    const kontak = [c.phone ? 'Telp/WA ' + c.phone : '', c.email].filter(Boolean).join(' · ');
+    return el('div', {class: 'inv2-small'}, c.address ? [c.address, el('br')] : null, kontak);
   },
-  invLines(t) {
-    return el('table', {class: 'lines'}, el('thead', null, el('tr', null, el('th', {style: 'width:34px'}, 'No'), el('th', null, 'Deskripsi'), el('th', {class: 'num'}, 'Jumlah'), el('th', {class: 'num'}, 'Harga satuan'), el('th', {class: 'num'}, 'Subtotal'))),
-      el('tbody', null, t.lines.map((l, n) => { const it = itemOf(l.itemId); return el('tr', null, el('td', null, n + 1), el('td', null, it?.name, it?.code ? [' ', el('span', {style: 'color:#566878'}, `(${it.code})`)] : null),
-        el('td', {class: 'num'}, `${fmtQty(l.qty)} ${it?.unit ?? ''}`), el('td', {class: 'num'}, rp(l.price)), el('td', {class: 'num'}, rp(l.qty * l.price))); })));
+  // Status pelunasan: LUNAS (hijau) bila tak ada kekurangan, selain itu SEBAGIAN DIBAYAR / BELUM DIBAYAR (merah)
+  inv2StatusOf: (kurang, paidSum) => (kurang <= 0 ? 'lunas' : paidSum > 0 ? 'sebagian' : 'belum'),
+  INV2_STATUS: {lunas: 'LUNAS', sebagian: 'SEBAGIAN DIBAYAR', belum: 'BELUM DIBAYAR'},
+  inv2Status: st => el('div', {class: 'inv2-status ' + st}, DLG.INV2_STATUS[st]),
+  inv2Parties(t) {
+    const kv = [['Jatuh tempo', t.pay === 'credit' ? (t.due ? fmtDate(t.due) : 'Sesuai kesepakatan') : 'Saat diterima'], ['No. PO / kontrak', t.poNo], ['No. faktur pajak', t.fpNo]].filter(x => x[1]);
+    return el('div', {class: 'inv2-two'},
+      el('div', null, el('div', {class: 'inv2-lbl'}, 'Ditagihkan kepada'), el('b', null, partyOf(t)), t.custAddr ? [el('br'), t.custAddr] : null, t.custNpwp ? [el('br'), 'NPWP ' + t.custNpwp] : null),
+      el('div', null, t.subject ? [el('div', {class: 'inv2-lbl'}, 'Perihal'), el('div', null, t.subject)] : null,
+        el('div', {class: 'inv2-small', style: 'margin-top:6px'}, kv.map(([k, v]) => k + ': ' + v).join(' · '))));
   },
-  invNotes(t, due) {
+  inv2Row: (no, label, amt, cls, sub) => el('tr', cls ? {class: cls} : null, el('td', null, no), el('td', null, label, sub ? [el('br'), el('span', {class: 'inv2-small'}, sub)] : null), el('td', {class: 'rp'}, amt)),
+  inv2Neg: v => '− ' + rp(v),
+  inv2Item(l) {
+    const it = itemOf(l.itemId), name = it?.name ?? '';
+    return l.qty === 1 ? name : `${name} — ${fmtQty(l.qty)} ${it?.unit ?? ''} × ${rp(l.price)}`;
+  },
+  // Potongan dan pajak (hanya bila ada) di antara pos dan TOTAL
+  inv2Adjust(t, n) {
+    const row = DLG.inv2Row, neg = DLG.inv2Neg, T = state.tax;
+    return [t.discount ? row('', 'Diskon', neg(t.discount)) : null,
+      t.ppn ? row('', `PPN ${T.ppnRate}%`, rp(t.ppn)) : null,
+      t.wapu && t.ppn ? row('', 'PPN dipungut pembeli (WAPU)', neg(t.ppn)) : null,
+      ...t.pphParts.map(x => row('', `${PPH_LABEL[x.code]} ${String(x.rate).replace('.', ',')}%`, neg(x.amt)))];
+  },
+  // Retur yang uangnya dikembalikan tunai (transaksi keluar ber-returnId), agar tabel tetap berjumlah benar
+  invRefunds(t) {
+    const ids = new Set(retOf(t).filter(r => r.settle === 'cash').map(r => r.id));
+    return state.tx.filter(x => ids.has(x.returnId)).sort((x, y) => cmpText(x.date, y.date)).map(x => ({date: x.date, how: accName(x.accountId), ref: x.ref, amt: x.amount}));
+  },
+  inv2Table(t, n, pays, kurang, refunds) {
+    const row = DLG.inv2Row, neg = DLG.inv2Neg;
+    return el('table', null, el('tbody', null,
+      el('tr', null, el('th', {style: 'width:6%'}, 'No.'), el('th', null, 'Uraian'), el('th', {class: 'rp', style: 'width:22%'}, 'Jumlah')),
+      t.lines.map((l, i) => row(i + 1, DLG.inv2Item(l), rp(l.qty * l.price), null, l.note)),
+      DLG.inv2Adjust(t, n),
+      row('', 'TOTAL', rp(n.due + n.retAmt), 'inv2-total'),
+      n.retAmt ? row('', 'Retur', neg(n.retAmt)) : null,
+      pays.map(p => row('', 'Dibayar', neg(p.amt), null, [fmtDate(p.date), p.how, p.ref ? 'No. transaksi ' + p.ref : ''].filter(Boolean).join(' · '))),
+      refunds.map(p => row('', 'Dikembalikan (retur)', '+ ' + rp(p.amt), null, [fmtDate(p.date), p.how, p.ref ? 'No. bukti ' + p.ref : ''].filter(Boolean).join(' · '))),
+      row('', 'KEKURANGAN', kurang > 0 ? rp(kurang) : 'LUNAS', 'inv2-total')));
+  },
+  // Terbilang kekurangan (atau total bila belum ada pembayaran); rekening tujuan bila masih ada kekurangan; catatan hanya bila diisi
+  inv2Notes(t, kurang, paidSum, n) {
+    const c = state.company, note = t.desc || c.invoiceNote;
+    const label = kurang > 0 ? (paidSum > 0 ? 'Terbilang kekurangan: ' : 'Terbilang: ') : (n.retAmt ? 'Terbilang (setelah retur): ' : 'Terbilang: ');
+    return el('div', {class: 'inv2-ket'},
+      el('div', null, el('b', null, label), terbilang(kurang > 0 ? kurang : n.due) + '.'),
+      c.bankInfo && kurang > 0 ? el('div', {class: 'inv2-bank'}, el('div', {class: 'inv2-lbl'}, 'Pembayaran kekurangan ke'), el('b', null, c.bankInfo), el('br'),
+        'Cantumkan nomor invoice ', el('b', null, t.ref ?? ''), ' pada berita transfer.') : null,
+      note ? el('div', {style: 'margin-top:8px'}, el('b', null, 'Catatan: '), note) : null);
+  },
+  // TTD & stempel dari profil perusahaan, hanya bila dicentang pada transaksi ini; meterai untuk dokumen > Rp5 juta tetap
+  inv2Sign(t, due) {
+    const c = state.company, ttd = t.sign && LOGO_RE.test(c.signImg || ''), cap = t.sign && LOGO_RE.test(c.stampImg || '');
+    return el('div', {class: 'inv2-sign'}, 'Hormat kami,', el('br'), c.name || 'Nama Perusahaan',
+      due > 5000000 ? el('div', {class: 'inv-stamp'}, 'Meterai Rp10.000') : null,
+      el('div', {class: 'inv2-sigbox'}, cap ? el('img', {class: 'inv2-stempel', src: c.stampImg, alt: 'Stempel'}) : null, ttd ? el('img', {class: 'inv2-ttd', src: c.signImg, alt: 'Tanda tangan'}) : null),
+      el('div', {class: 'inv2-garis'}), el('b', null, c.checkedName || '(..............................)'), el('div', {class: 'inv2-small'}, c.checkedTitle));
+  },
+  // QR opsional: pustaka bwip-js (vendor/, MIT) baru dimuat saat invoice memang memuat teks QR; digambar ke canvas lalu jadi <img>
+  loadQr: () => (window.bwipjs ? Promise.resolve() : new Promise((ok, no) => {
+    const s = document.createElement('script'); s.src = 'vendor/bwip-js-min.js'; s.onload = ok; s.onerror = no; document.head.append(s);
+  })),
+  // Cetak setelah QR (bila ada) dan semua gambar siap; TTD/stempel dicentang tetapi belum diunggah diberi tahu
+  invPrint(t, qr) {
     const c = state.company;
-    return el('div', null,
-      c.bankInfo ? [el('div', {class: 'inv-lbl'}, 'Pembayaran ke'), el('div', {class: 'inv-pay'}, `${c.bankInfo}\nCantumkan nomor invoice ${t.ref ?? ''} pada berita transfer.`)] : null,
-      el('div', {class: 'inv-lbl', style: 'margin-top:12px'}, 'Terbilang'), el('i', null, terbilang(due)),
-      t.desc || c.invoiceNote ? [el('div', {class: 'inv-lbl', style: 'margin-top:12px'}, 'Catatan'), t.desc || c.invoiceNote] : null);
+    if (t.sign && !(LOGO_RE.test(c.signImg || '') && LOGO_RE.test(c.stampImg || ''))) toast('Tanda tangan/stempel belum lengkap diunggah di Atur; invoice dicetak tanpa yang belum ada.');
+    const siapQr = qr ? DLG.qrInto(qr, t.qrText).catch(() => { qr.parentNode.remove(); toast('QR tidak bisa dibuat; invoice dicetak tanpa QR.'); }) : Promise.resolve();
+    siapQr.then(() => Promise.all([...$('printArea').querySelectorAll('img')].map(i => i.decode().catch(() => {})))).finally(() => window.print());
   },
-  invSum(t, n) {
-    const row = DLG.invRow;
-    return tblC('inv-sum', row('Subtotal', Math.round(n.sub)), t.discount ? row('Diskon', t.discount, true) : null,
-      t.ppn ? [row('Dasar pengenaan pajak', n.total), row(`PPN (${state.tax.ppnRate}% × ${state.tax.dppNum}/${state.tax.dppDen})`, t.ppn), row('Jumlah tagihan', n.gross)] : null,
-      t.wapu && t.ppn ? row('PPN dipungut pembeli (WAPU)', t.ppn, true) : null,
-      t.pphParts.map(x => row(`${PPH_LABEL[x.code]} ${String(x.rate).replace('.', ',')}%`, x.amt, true)),
-      n.retAmt ? row('Retur', n.retAmt, true) : null,
-      el('tr', {class: 'grand'}, el('td', null, n.paid ? 'Total dibayar' : 'Jumlah harus dibayar'), el('td', null, rp(n.debt && !n.paid ? n.remain : n.due))));
-  },
-  invSign(due) {
-    const c = state.company;
-    return el('div', {class: 'inv-sign'}, el('div', null, 'Hormat kami,', due > 5000000 ? el('div', {class: 'inv-stamp'}, 'Meterai Rp10.000') : el('div', {style: 'height:66px'}), el('b', null, c.checkedName || '(..............................)'), el('div', null, c.checkedTitle)));
+  async qrInto(img, text) {
+    await DLG.loadQr();
+    const cv = document.createElement('canvas');
+    window.bwipjs.toCanvas(cv, {bcid: 'qrcode', text, scale: 3, eclevel: 'M', paddingwidth: 2, paddingheight: 2, backgroundcolor: 'FFFFFF'});
+    img.src = cv.toDataURL('image/png');
   },
 });
 function printInvoice(t) {
-  const n = DLG.invNums(t);
-  $('printArea').replaceChildren(el('div', {class: 'inv'},
-    DLG.invTop(t, n.paid),
-    DLG.invMeta(t),
-    DLG.invLines(t),
-    el('div', {class: 'inv-bottom'}, DLG.invNotes(t, n.due), DLG.invSum(t, n)),
-    DLG.invSign(n.due),
-    el('div', {class: 'inv-foot'}, 'Terima kasih atas kepercayaan Anda.')));
+  const n = DLG.invNums(t), pays = DLG.invPays(t), refunds = DLG.invRefunds(t), paidSum = pays.reduce((s, p) => s + p.amt, 0);
+  const back = refunds.reduce((s, p) => s + p.amt, 0);
+  const kurang = n.debt ? Math.max(0, remainOf(n.debt)) : Math.max(0, n.due - paidSum + back);
+  const qr = t.qrText ? el('img', {alt: 'QR'}) : null;
+  $('printArea').replaceChildren(el('div', {class: 'inv2'},
+    DLG.inv2Head(t, DLG.inv2StatusOf(kurang, paidSum)),
+    DLG.inv2Parties(t),
+    DLG.inv2Table(t, n, pays, kurang, refunds),
+    DLG.inv2Notes(t, kurang, paidSum, n),
+    el('div', {class: 'inv2-bottom'}, qr ? el('div', {class: 'inv2-qr'}, qr, el('div', {class: 'inv2-small'}, 'Pindai untuk data')) : el('div'), DLG.inv2Sign(t, n.due))));
   document.body.classList.add('print-voucher');
-  window.print();
+  DLG.invPrint(t, qr);
 }
 
 /* ---------- Karyawan & penggajian ----------
