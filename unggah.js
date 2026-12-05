@@ -319,7 +319,7 @@ function pkwtCheck(r) {
   if (r.status !== 'pkwt') { r.endDate = ''; return; }
   if (!r.endDate) throw new Error('Isi tanggal berakhir kontrak (PKWT)');
   if (r.endDate <= r.joinDate) throw new Error('Tanggal berakhir harus setelah tanggal mulai');
-  if (monthsBetween(r.joinDate, r.endDate) > 60) throw new Error('PKWT paling lama 5 tahun termasuk perpanjangan');
+  if (DLG.pkwtOver(r.joinDate, r.endDate)) throw new Error('PKWT paling lama 4 tahun: 2 tahun dan paling banyak 2 kali perpanjangan masing-masing 1 tahun (UU 27/2026 Pasal 82 ayat (2))');
 }
 function txRefCheck(v, x) {
   if (!v.ref) return;

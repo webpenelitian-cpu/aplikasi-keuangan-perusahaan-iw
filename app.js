@@ -92,7 +92,7 @@ const PTKP = {'TK/0': 54e6, 'TK/1': 58.5e6, 'TK/2': 63e6, 'TK/3': 67.5e6, 'K/0':
 const TER_CAT = {'TK/0': 'A', 'TK/1': 'A', 'K/0': 'A', 'TK/2': 'B', 'TK/3': 'B', 'K/1': 'B', 'K/2': 'B', 'K/3': 'C'};
 const PASAL17 = [[6e7, 5], [2.5e8, 15], [5e8, 25], [5e9, 30], [Infinity, 35]];
 const EMP_STATUS = {pkwtt: 'PKWTT (tetap)', pkwt: 'PKWT (kontrak)', harian: 'Harian lepas'};
-// umpMode: 'wajib' = memakai upah minimum; 'kesepakatan' = usaha mikro/kecil, upah menurut kesepakatan (PP 36/2021 Pasal 36)
+// umpMode: 'wajib' = memakai upah minimum; 'kesepakatan' = usaha mikro/kecil, upah menurut kesepakatan (UU 27/2026 Pasal 144: paling rendah 50% upah minimum yang berlaku)
 const HR = {umpMode: 'wajib', ump: 0, floor: 0, workDays: 5, jkk: 0.24, jkm: 0.3, jhtCo: 3.7, jhtEe: 2, jpCo: 2, jpEe: 1, kesCo: 4, kesEe: 1,
   jpCap: 11086300, kesCap: 12000000, onJkk: true, onJkm: true, onJht: true, onJp: true, onKes: true};
 
@@ -3442,7 +3442,8 @@ function printInvoice(t) {
 }
 
 /* ---------- Karyawan & penggajian ----------
-   Dasar: UU 13/2003 jo. UU 6/2023, PP 35/2021 (PKWT, lembur), PP 36/2021 (upah), Permenaker 6/2016 (THR), PP 58/2023 (TER PPh 21).
+   Dasar: UU 27/2026 Pelindungan Ketenagakerjaan (berlaku 28-10-2026; mencabut UU 13/2003 serta Pasal 80 huruf a dan Pasal 81 Lampiran UU 6/2023, Pasal 311),
+   PP 35/2021 (lembur) dan PP 36/2021 (upah) tetap berlaku sepanjang tidak bertentangan (Pasal 310), Permenaker 6/2016 (THR), PP 58/2023 (TER PPh 21).
    Pilihan upah minimum dan seluruh tarif BPJS bisa diatur sendiri di Karyawan → Aturan. */
 const empOf = id => state.employees.find(e => e.id === id);
 const monthsBetween = (a, b) => {
@@ -3459,7 +3460,10 @@ function pasal17(pkp) {
 }
 const empWage = e => e.wage + e.allow;
 const belowMin = e => state.hr.umpMode === 'wajib' && state.hr.ump > 0 && e.status !== 'harian' && empWage(e) < state.hr.ump;
-const belowFloor = e => state.hr.umpMode === 'kesepakatan' && state.hr.floor > 0 && e.status !== 'harian' && empWage(e) < state.hr.floor;
+// Usaha mikro/kecil: batas bawah = batas kesepakatan yang diisi, tetapi tidak pernah di bawah 50% upah minimum yang berlaku
+// (UU 27/2026 Pasal 144 ayat (3)); tanpa UMP/UMK dan tanpa batas kesepakatan tidak ada yang bisa diperiksa
+const umkFloor = hr => Math.max(hr.floor || 0, hr.ump > 0 ? Math.ceil(hr.ump / 2) : 0);
+const belowFloor = e => state.hr.umpMode === 'kesepakatan' && umkFloor(state.hr) > 0 && e.status !== 'harian' && empWage(e) < umkFloor(state.hr);
 const empActive = (e, ym) => (!e.joinDate || e.joinDate <= lastDayOf(ym)) && (!e.exitDate || e.exitDate >= ym + '-01');
 
 // Upah pokok dan tunjangan tetap bulan ini. Masuk atau keluar di tengah bulan: upah bulanan dihitung sebanding hari kalender
@@ -3604,11 +3608,11 @@ const RULE_MONEY = {hUmp: 'ump', hFloor: 'floor', hJpCap: 'jpCap', hKesCap: 'kes
 const RULE_ON = {hOnJkk: 'onJkk', hOnJkm: 'onJkm', hOnJht: 'onJht', hOnJp: 'onJp', hOnKes: 'onKes'};
 function showUmpMode() {
   const wajib = $('hMode').value === 'wajib';
-  $('hUmpWrap').style.display = wajib ? '' : 'none';
+  $('hUmpWrap').style.display = '';
   $('hFloorWrap').style.display = wajib ? 'none' : '';
   $('hModeInfo').textContent = wajib
     ? 'Upah pokok + tunjangan tetap tidak boleh di bawah UMP/UMK yang ditetapkan gubernur. Isi angkanya dari keputusan gubernur tahun berjalan; aplikasi memberi peringatan bila ada upah di bawahnya.'
-    : 'Usaha mikro dan kecil dikecualikan dari upah minimum. Upah ditetapkan berdasarkan kesepakatan pengusaha dan pekerja, paling sedikit 50% rata-rata konsumsi masyarakat provinsi dan paling sedikit 25% di atas garis kemiskinan provinsi (PP 36/2021 Pasal 36). Uang kompensasi PKWT juga mengikuti kesepakatan (PP 35/2021 Pasal 16 ayat 6).';
+    : 'Usaha mikro dan kecil dikecualikan dari upah minimum. Upah ditetapkan berdasarkan kesepakatan pemberi kerja dan pekerja, paling rendah 50% dari upah minimum yang berlaku (UU 27/2026 Pasal 144). Isi UMP/UMK agar batas 50% itu diperiksa; batas bawah kesepakatan yang lebih tinggi boleh diisi. Uang kompensasi PKWT juga mengikuti kesepakatan (PP 35/2021 Pasal 16 ayat 6).';
 }
 function renderRules() {
   const h = state.hr;
@@ -3636,15 +3640,22 @@ let editingEmp = null;
 const EMP_TEXT = {eName: 'name', eNik: 'nik', eNpwp: 'npwp', eTitle: 'title', eTkNo: 'bpjsTkNo', eKesNo: 'bpjsKesNo', eBank: 'bank'};
 Object.assign(DLG, {
   // Upah di bawah UMP/UMK (mode wajib) atau di bawah batas bawah kesepakatan; null bila tidak ada catatan
+  // Pesan batas upah usaha mikro/kecil: sebut Pasal 144 hanya bila batas 50% UMP/UMK yang berlaku, bukan batas kesepakatan yang diisi pengguna
+  umkNote(hr) {
+    const half = hr.ump > 0 ? Math.ceil(hr.ump / 2) : 0;
+    return half >= (hr.floor || 0) ? `Upah di bawah 50% UMP/UMK ${rp(half)} (UU 27/2026 Pasal 144).` : `Upah di bawah batas bawah kesepakatan ${rp(hr.floor)}.`;
+  },
+  // PKWT melewati 4 tahun dihitung per tanggal (bukan bulan penuh): akhir kontrak > tanggal mulai + 4 tahun
+  pkwtOver: (join, end) => end > String(+join.slice(0, 4) + 4) + join.slice(4),
   empMinNote(w, hr) {
     if (hr.umpMode === 'wajib' && hr.ump && w && w < hr.ump) return el('span', {class: 'out'}, `Upah di bawah UMP/UMK ${rp(hr.ump)}.`);
-    if (hr.umpMode === 'kesepakatan' && hr.floor && w && w < hr.floor) return el('span', {class: 'out'}, `Upah di bawah batas bawah kesepakatan ${rp(hr.floor)}.`);
+    if (hr.umpMode === 'kesepakatan' && umkFloor(hr) && w && w < umkFloor(hr)) return el('span', {class: 'out'}, DLG.umkNote(hr));
     return null;
   },
   empPkwtNotes(w, hr) {
-    const notes = ['PKWT tidak boleh untuk pekerjaan tetap dan seluruh jangka waktunya beserta perpanjangan paling lama 5 tahun (PP 35/2021 Pasal 8).'];
+    const notes = ['Jangka waktu PKWT paling lama 2 tahun dan hanya dapat diperpanjang 2 kali, masing-masing paling lama 1 tahun (UU 27/2026 Pasal 82 ayat (2)). Aplikasi hanya memeriksa total 4 tahun; jangka awal dan jumlah perpanjangan diperiksa sendiri.'];
     const j = $('eJoin').value, end = $('eEnd').value;
-    if (j && end && monthsBetween(j, end) > 60) notes.push(el('span', {class: 'out'}, 'Jangka waktu kontrak melebihi 5 tahun.'));
+    if (j && end && DLG.pkwtOver(j, end)) notes.push(el('span', {class: 'out'}, 'Jangka waktu kontrak melebihi batas total 4 tahun (2 tahun + 2 kali perpanjangan 1 tahun).'));
     if (j && w) {
       const m = monthsBetween(j, end || today());
       notes.push(hr.umpMode === 'kesepakatan' ? 'Uang kompensasi saat kontrak berakhir mengikuti kesepakatan (usaha mikro/kecil).'
@@ -3658,7 +3669,7 @@ function showEmpFields() {
   $('eEndWrap').style.display = st === 'pkwt' ? '' : 'none';
   $('eWageLabel').textContent = st === 'harian' ? 'Upah per hari (Rp)' : 'Gaji pokok per bulan (Rp)';
   const w = parseMoney($('eWage').value) + parseMoney($('eAllow').value), hr = state.hr, notes = [];
-  if (st !== 'harian') notes.push(DLG.empMinNote(w, hr), hr.umpMode === 'wajib' && !hr.ump ? 'Isi nilai UMP/UMK di tab Aturan agar upah bisa diperiksa.' : null);
+  if (st !== 'harian') notes.push(DLG.empMinNote(w, hr), !hr.ump ? 'Isi nilai UMP/UMK di tab Aturan agar upah bisa diperiksa.' : null);
   if (st === 'pkwt') notes.push(...DLG.empPkwtNotes(w, hr));
   $('eHint').replaceChildren(...notes.filter(Boolean).flatMap((x, i) => i ? [el('br'), x] : [x]));
 }
@@ -3692,7 +3703,7 @@ Object.assign(DLG, {
     const join = $('eJoin').value, end = $('eEnd').value, exit = $('eExit').value;
     if (status === 'pkwt' && !DATE_RE.test(end)) return 'Isi tanggal berakhir kontrak (PKWT)';
     if (status === 'pkwt' && end <= join) return 'Tanggal berakhir kontrak harus setelah tanggal mulai';
-    if (status === 'pkwt' && monthsBetween(join, end) > 60) return 'PKWT paling lama 5 tahun termasuk perpanjangan';
+    if (status === 'pkwt' && DLG.pkwtOver(join, end)) return 'PKWT paling lama 4 tahun: 2 tahun dan paling banyak 2 kali perpanjangan masing-masing 1 tahun (UU 27/2026 Pasal 82 ayat (2))';
     if (exit && exit < join) return 'Tanggal keluar tidak boleh sebelum tanggal mulai';
     return '';
   },

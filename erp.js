@@ -3,7 +3,7 @@
 /* Modul ERP: perusahaan bersama (banyak pengguna), penjualan & CRM, pembelian & gudang, akuntansi lanjutan, dan SDM lanjutan.
    Berkas ini dimuat setelah app.js dan memakai fungsi serta data yang sama. */
 
-const APP_VERSION = '57'; // ikut tertulis di nama CACHE sw.js lewat tests/alat/sw-versi.js
+const APP_VERSION = '58'; // ikut tertulis di nama CACHE sw.js lewat tests/alat/sw-versi.js
 const ROLES = {owner: 'Pimpinan', finance: 'Keuangan', sales: 'Penjualan', warehouse: 'Gudang & pembelian', hr: 'SDM', viewer: 'Hanya lihat'};
 const ROLE_VIEWS = {sales: ['dashboard', 'transaksi', 'jualbeli', 'erp', 'hutang', 'unggah', 'laporan', 'panduan', 'pengaturan'], warehouse: ['dashboard', 'transaksi', 'jualbeli', 'erp', 'hutang', 'unggah', 'laporan', 'panduan', 'pengaturan'],
   hr: ['dashboard', 'karyawan', 'unggah', 'laporan', 'panduan', 'pengaturan'], viewer: ['dashboard', 'laporan', 'panduan', 'pengaturan']};
@@ -975,7 +975,7 @@ function hrDash() {
   const paid = state.payrolls.some(p => p.period === prev), under = act.filter(e => belowMin(e) || belowFloor(e));
   const docs = state.empdocs.filter(x => x.exp && x.exp <= days(now, 30)), shiftNow = state.shifts.filter(s => s.date === now);
   const lastScore = act.map(e => [e, sorted(state.reviews.filter(r => r.empId === e.id))[0]]).filter(x => x[1]);
-  const alerts = hrAlerts({paid, act, prev, under, ending, wait, todayAtt, umpMissing: hr.umpMode === 'wajib' && !hr.ump && act.length, docs});
+  const alerts = hrAlerts({paid, act, prev, under, ending, wait, todayAtt, umpMissing: !hr.ump && act.length, docs});
   const n = f => act.filter(f).length;
   return dashPage({title: 'Dasbor SDM', sub: 'Tenaga kerja, kehadiran, kontrak, dan biaya gaji.', alerts,
     kpis: [['Karyawan aktif', String(act.length), '', `${n(e => e.status === 'pkwtt')} tetap · ${n(e => e.status === 'pkwt')} kontrak · ${n(e => e.status === 'harian')} harian`], ['Tingkat kehadiran', monthAtt.length ? pct(hadir / monthAtt.length * 100) : '—', '', 'Bulan ini, dari absensi terisi'],
