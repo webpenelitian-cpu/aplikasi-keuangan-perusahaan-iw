@@ -3485,7 +3485,7 @@ Object.assign(DLG, {
     return l.qty === 1 ? name : `${name} — ${fmtQty(l.qty)} ${it?.unit ?? ''} × ${rp(l.price)}`;
   },
   // Potongan dan pajak (hanya bila ada) di antara pos dan TOTAL
-  inv2Adjust(t, n) {
+  inv2Adjust(t) {
     const row = DLG.inv2Row, neg = DLG.inv2Neg, T = state.tax;
     return [t.discount ? row('', 'Diskon', neg(t.discount)) : null,
       t.ppn ? row('', `PPN ${T.ppnRate}%`, rp(t.ppn)) : null,
@@ -3502,7 +3502,7 @@ Object.assign(DLG, {
     return el('table', null, el('tbody', null,
       el('tr', null, el('th', {style: 'width:6%'}, 'No.'), el('th', null, 'Uraian'), el('th', {class: 'rp', style: 'width:22%'}, 'Jumlah')),
       t.lines.map((l, i) => row(i + 1, DLG.inv2Item(l), rp(l.qty * l.price), null, l.note)),
-      DLG.inv2Adjust(t, n),
+      DLG.inv2Adjust(t),
       row('', 'TOTAL', rp(n.due + n.retAmt), 'inv2-total'),
       n.retAmt ? row('', 'Retur', neg(n.retAmt)) : null,
       pays.map(p => row('', 'Dibayar', neg(p.amt), null, [fmtDate(p.date), p.how, p.ref ? 'No. transaksi ' + p.ref : ''].filter(Boolean).join(' · '))),
