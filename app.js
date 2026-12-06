@@ -3593,7 +3593,9 @@ function payBase(e, inp, ym) {
   const base = harian ? Math.round(e.wage * days) : Math.round(e.wage * frac), fixed = harian ? e.allow : Math.round(e.allow * frac);
   return {harian, days, frac, base, fixed, wage: base + fixed};
 }
-// Upah lembur: PP 35/2021 Pasal 31-33. Upah sejam = 1/173 upah sebulan (paling sedikit 75% bila ada tunjangan tidak tetap)
+// Upah lembur: UU 27/2026 Pasal 116 dan 125, pelaksananya PP 35/2021 Pasal 31-33 (Pasal 310). Upah sejam = 1/173 upah sebulan;
+// UU 27/2026 Pasal 116 ayat (3) memakai upah pokok + tunjangan tetap, aplikasi memakai batas bawah 75% PP 35/2021 Pasal 32 ayat (4)
+// (bila ada tunjangan tidak tetap) sehingga tidak pernah lebih rendah
 function hourlyRate(e, hr, harian, varAllow) {
   const monthly = (harian ? e.wage * (hr.workDays === 6 ? 25 : 21) : e.wage) + e.allow, all = monthly + varAllow;
   return (varAllow && monthly < all * .75 ? all * .75 : monthly) / 173;
@@ -3603,9 +3605,21 @@ function payOvertime(e, inp, hr, harian, varAllow) {
   const otHours = inp.otHours || 0, otDays = otHours ? Math.min(otHours, inp.otDays || Math.ceil(otHours / 4)) : 0;
   const hdHours = inp.hdHours || 0, hdDays = hdHours ? inp.hdDays || 1 : 0, L = hr.workDays === 6 ? 7 : 8;
   const hdPay = h => h <= L ? 2 * h : 2 * L + 3 * Math.min(1, h - L) + 4 * Math.max(0, h - L - 1);
-  const ot = Math.round(hourly * (1.5 * otDays + 2 * (otHours - otDays) + (hdDays ? hdDays * hdPay(hdHours / hdDays) : 0)));
-  return {otHours, hdHours, ot};
+  const hs = DLG.shortHoliday(inp, hr);
+  const ot = Math.round(hourly * (1.5 * otDays + 2 * (otHours - otDays) + (hdDays ? hdDays * hdPay(hdHours / hdDays) : 0) + hs.units));
+  return {otHours, hdHours: hdHours + hs.hours, ot};
 }
+Object.assign(DLG, {
+  // Hari libur resmi jatuh pada hari kerja terpendek (pola 6 hari kerja): jam 1-5 2x, jam 6 3x, jam 7-9 4x
+  // (UU 27/2026 Pasal 125 ayat (3) huruf b = PP 35/2021 Pasal 31 ayat (2) huruf b). Pola 5 hari kerja tidak punya ketentuan ini.
+  shortHoliday(inp, hr) {
+    const hours = hr.workDays === 6 ? inp.hsHours || 0 : 0, days = hours ? inp.hsDays || 1 : 0, h = days ? hours / days : 0;
+    const units = h <= 5 ? 2 * h : 10 + 3 * Math.min(1, h - 5) + 4 * Math.max(0, h - 6);
+    return {hours, units: days * units};
+  },
+  // Isian proses gaji: hari kerja hanya untuk upah harian; libur di hari kerja terpendek hanya untuk pola 6 hari kerja
+  runShown: (k, e) => (k !== 'days' || e.status === 'harian') && (!k.startsWith('hs') || state.hr.workDays === 6)
+});
 // BPJS dihitung dari upah pokok + tunjangan tetap; JP dan Kesehatan memakai batas upah tertinggi
 const pctOf = (b, p) => Math.round(b * p / 100);
 function bpjsBases(e, hr, harian, wage) {
@@ -3731,7 +3745,7 @@ function showUmpMode() {
   $('hFloorWrap').style.display = wajib ? 'none' : '';
   $('hModeInfo').textContent = wajib
     ? 'Upah pokok + tunjangan tetap tidak boleh di bawah UMP/UMK yang ditetapkan gubernur. Isi angkanya dari keputusan gubernur tahun berjalan; aplikasi memberi peringatan bila ada upah di bawahnya.'
-    : 'Usaha mikro dan kecil dikecualikan dari upah minimum. Upah ditetapkan berdasarkan kesepakatan pemberi kerja dan pekerja, paling rendah 50% dari upah minimum yang berlaku (UU 27/2026 Pasal 144). Isi UMP/UMK agar batas 50% itu diperiksa; batas bawah kesepakatan yang lebih tinggi boleh diisi. Uang kompensasi PKWT juga mengikuti kesepakatan (PP 35/2021 Pasal 16 ayat 6).';
+    : 'Usaha mikro dan kecil dikecualikan dari upah minimum. Upah ditetapkan berdasarkan kesepakatan pemberi kerja dan pekerja, paling rendah 50% dari upah minimum yang berlaku (UU 27/2026 Pasal 144). Isi UMP/UMK agar batas 50% itu diperiksa; batas bawah kesepakatan yang lebih tinggi boleh diisi. Uang kompensasi PKWT (UU 27/2026 Pasal 88) juga mengikuti kesepakatan (pelaksananya PP 35/2021 Pasal 16 ayat (6), tetap berlaku lewat Pasal 310).';
 }
 function renderRules() {
   const h = state.hr;
@@ -3867,7 +3881,8 @@ $('btnAddEmp').onclick = () => openEmp();
 
 /* Proses gaji: perhitungan langsung tampil saat angka diisi */
 const RUN_INPUTS = [['days', 'Hari kerja', 0], ['varAllow', 'Tunjangan tidak tetap', 1], ['otHours', 'Jam lembur hari kerja', 0], ['otDays', 'Dalam berapa hari', 0],
-  ['hdHours', 'Jam lembur hari libur', 0], ['hdDays', 'Dalam berapa hari', 0], ['bonus', 'Bonus / THR', 1], ['deduct', 'Potongan kasbon', 1]];
+  ['hdHours', 'Jam lembur hari libur', 0], ['hdDays', 'Dalam berapa hari', 0],
+  ['hsHours', 'Jam lembur libur resmi di hari kerja terpendek', 0], ['hsDays', 'Dalam berapa hari', 0], ['bonus', 'Bonus / THR', 1], ['deduct', 'Potongan kasbon', 1]];
 const runPeriod = () => /^\d{4}-\d{2}$/.test($('runPeriod').value) ? $('runPeriod').value : today().slice(0, 7);
 function runInputs(row) {
   const o = {};
@@ -3878,17 +3893,18 @@ function runRowCalc(row) {
   const e = empOf(row.dataset.id), ym = runPeriod();
   return payCalc(e, runInputs(row), ym, yearPrior(e.id, ym));
 }
-// Batas waktu lembur: PP 35/2021 Pasal 26 (lembur di hari libur tidak termasuk batas ini)
-// Batas lembur hari libur per hari: 11 jam (6 hari kerja) atau 12 jam (5 hari kerja)
+// Batas waktu lembur: UU 27/2026 Pasal 116 ayat (1) huruf c (PP 35/2021 Pasal 26); lembur di hari libur tidak termasuk batas ini
+// Batas lembur hari libur per hari (UU 27/2026 Pasal 125): 11 jam (6 hari kerja), 12 jam (5 hari kerja), 9 jam bila libur di hari kerja terpendek
 function holidayOtOver(inp) {
-  const L = state.hr.workDays === 6 ? 11 : 12;
-  return inp.hdHours && inp.hdHours / (inp.hdDays || 1) > L ? `Lembur hari libur melebihi ${L} jam sehari.` : '';
+  const L = state.hr.workDays === 6 ? 11 : 12, hs = DLG.shortHoliday(inp, state.hr).hours;
+  return [inp.hdHours && inp.hdHours / (inp.hdDays || 1) > L ? `Lembur hari libur melebihi ${L} jam sehari.` : '',
+    hs / (inp.hsDays || 1) > 9 ? 'Lembur libur resmi di hari kerja terpendek melebihi 9 jam sehari.' : ''].filter(Boolean);
 }
 function otWarn(ym, inp) {
   const w = [], days = +lastDayOf(ym).slice(8), h = inp.otHours || 0, d = inp.otDays || Math.ceil(h / 4), hd = holidayOtOver(inp);
   if (h && h / d > 4) w.push('Lembur hari kerja melebihi 4 jam sehari.');
   if (h > 18 * days / 7) w.push(`Lembur hari kerja melebihi 18 jam seminggu (sekitar ${Math.floor(18 * days / 7)} jam sebulan).`);
-  if (hd) w.push(hd);
+  w.push(...hd);
   if (h && h / d >= 4) w.push('Lembur 4 jam atau lebih wajib diberi makan dan minum minimal 1.400 kkal, tidak bisa diganti uang.');
   return w;
 }
@@ -3916,7 +3932,7 @@ function renderRun() {
   $('runRows').replaceChildren(...(emps.length ? emps.map(e => el('div', {class: 'prow', 'data-id': e.id},
     el('div', {style: 'display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px'}, el('div', null, el('b', null, e.name), ' ', el('span', {class: 'muted'}, `${e.title ?? ''} · ${EMP_STATUS[e.status]} · ${e.ptkp ?? ''}`)),
       el('button', {type: 'button', class: 'btn sm', 'data-act': 'fillThr', 'data-id': e.id}, 'Hitung THR')),
-    el('div', {class: 'form-grid pin'}, RUN_INPUTS.filter(([k]) => k !== 'days' || e.status === 'harian').map(([k, label, money]) => el('label', {class: 'f'}, label, el('input', {'data-k': k, class: money ? 'm' : '', inputmode: money ? 'numeric' : 'decimal'})))),
+    el('div', {class: 'form-grid pin'}, RUN_INPUTS.filter(([k]) => DLG.runShown(k, e)).map(([k, label, money]) => el('label', {class: 'f'}, label, el('input', {'data-k': k, class: money ? 'm' : '', inputmode: money ? 'numeric' : 'decimal'})))),
     belowMin(e) ? el('div', {class: 'out', style: 'font-size:12px;margin-top:6px'}, `Upah di bawah UMP/UMK ${rp(state.hr.ump)}.`) : null,
     el('div', {class: 'pcalc'}))) : [el('div', {class: 'empty'}, 'Tidak ada karyawan yang perlu digaji pada periode ini.')]));
   $('runRef').value = nextCode('GJ', $('runDate').value || today(), state.payrolls.map(p => p.ref));
@@ -3955,7 +3971,7 @@ $('runForm').onsubmit = ev => {
   const err = runFormError(rows, date, ref);
   if (err) return fail(err);
   const over = rows.flatMap(r => otWarn(period, runInputs(r)).filter(x => /melebihi/.test(x)));
-  if (over.length && !confirm(`Ada lembur melebihi batas PP 35/2021 Pasal 26:\n${[...new Set(over)].join('\n')}\nTetap simpan?`)) return fail('Dibatalkan');
+  if (over.length && !confirm(`Ada lembur melebihi batas UU 27/2026 Pasal 116 dan 125 (PP 35/2021 Pasal 26 dan 31):\n${[...new Set(over)].join('\n')}\nTetap simpan?`)) return fail('Dibatalkan');
   const lines = rows.map(runRowCalc).map(cleanPayLine).filter(l => l.bruto > 0);
   if (!lines.length) return fail('Belum ada upah yang diisi');
   if (lines.some(l => l.net < 0)) return fail('Ada gaji bersih minus; periksa potongan');
