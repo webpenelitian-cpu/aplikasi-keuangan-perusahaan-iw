@@ -1,6 +1,6 @@
 // Service worker: aplikasi tetap terbuka tanpa internet.
 // CACHE diturunkan otomatis dari isi aset (tests/alat/sw-versi.js, dijalankan terbitkan.ps1); jangan diubah manual.
-const CACHE = 'keuangan-umkm-v61-170d9ad4eca4';
+const CACHE = 'keuangan-umkm-v62-0745602864be';
 const ASSETS = [
   './', './index.html', './app.js', './erp.js', './unggah.js', './panduan.js', './cloud.js', './firebase-config.js', './manifest.webmanifest',
   './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png', './icons/apple-touch-icon.png', './icons/logo-gmj.png',
@@ -32,7 +32,8 @@ self.addEventListener('install', e => {
 });
 
 self.addEventListener('activate', e => {
-  e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k)))));
+  // Origin github.io dipakai bersama aplikasi lain: hapus hanya simpanan lama milik aplikasi ini (awalan keuangan-umkm-)
+  e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k.startsWith('keuangan-umkm-') && k !== CACHE).map(k => caches.delete(k)))));
   self.clients.claim();
 });
 
