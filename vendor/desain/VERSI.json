@@ -1,18 +1,18 @@
 {
-  "versi": "1.2.0",
-  "tanggal": "2026-12-13",
+  "versi": "1.3.0",
+  "tanggal": "2026-12-14",
   "berkas": {
-    "desain.css": "ba182ca1809ca3d1b5748e101dd1c1d3c4f2e991b5afc9953c26ff458355e6c5",
-    "desain.min.css": "22fc51b6b0dd391847850dd5b5f47c66f93c299edf9e53343c73f240a8910d08",
+    "desain.css": "91e108c959c1ac4ca2931131180e6fd0ec633e6e9ba36e4d4803c38ab3763c4b",
+    "desain.min.css": "39f4ce930b886fa976185459a5e20a2068e1d7737a78b398df112fab85827138",
     "tema.js": "1f95abd7b48ef6c6f5728f944c3ae1ad591e4f3a4ef6f57c1c8a17cab6e10ae8",
     "ikon-sprite.html": "aa79bc886cfac40f263f7716f8793d81a445de24d66751ca6da5449c1d3e51f4"
   },
   "alat": {
-    "buat_versi.py": "e6a1ab32e75861cfe63c2f1d20243c5e8d9e7d045f7b534c4fe1101628c02b14",
+    "buat_versi.py": "0f2803e23f1042bb0595969d18449c8654f0be3adb59a1b9a984e46ebbc93205",
     "cek_kontras_token.py": "18a6dfea402ae7ac4bf8487143b5db124a8ded7fcf167b52fcbf55547ad8d8a8",
-    "cek_unslop_statis.py": "ff9f6b481eca74005c17ed40490e65b409eaae6d608f3be7b6bd8dc05ec949c7",
+    "cek_unslop_statis.py": "3f76563262cdd71513cfbfdc6b52017123ec3932a2f1e4544d64374cd4120823",
     "jalankan_lighthouse.py": "7e28ed1e2675ae03f7a13a2e52a44358511d5b3ad51ff27e3066822d86f50e94",
-    "turunkan_aksen.py": "13b421866b47cf6005775324faf8abf0232c00eabf4255fa61fb6640c5ac314c",
+    "turunkan_aksen.py": "4a5ae17bef148f72d012b1a66caeccf6a28156b16377ce09daa10d2748b0e7de",
     "ukur_halaman.py": "38e8a9c18a5ff0bd2475b1e6a6820293836b865fd2255c173df41ddac822f252"
   }
 }

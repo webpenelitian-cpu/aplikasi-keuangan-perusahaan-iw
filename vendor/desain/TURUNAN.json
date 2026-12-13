@@ -1,0 +1,11 @@
+{
+  "aplikasi": "pt-gm-musara-jaya",
+  "versi_sumber": "1.3.0",
+  "sumber": "desain.min.css",
+  "sumber_sha256": "39f4ce930b886fa976185459a5e20a2068e1d7737a78b398df112fab85827138",
+  "berkas": {
+    "desain.min.css": "ee8a45b01c2c7b69525f8e36903d8b01748ea717ed4ebf6a157d6db5ca9b7374"
+  },
+  "id_dibuang": 16,
+  "cara": "python -I desain\\alat\\buat_versi.py --salin <folder> --hanya pt-gm-musara-jaya (paket desain Lapis Tenang; tanpa nama aplikasi lain)"
+}
