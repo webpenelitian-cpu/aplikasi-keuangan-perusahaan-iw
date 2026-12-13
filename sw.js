@@ -1,8 +1,9 @@
 // Service worker: aplikasi tetap terbuka tanpa internet.
 // CACHE diturunkan otomatis dari isi aset (tests/alat/sw-versi.js, dijalankan terbitkan.ps1); jangan diubah manual.
-const CACHE = 'keuangan-umkm-v62-0745602864be';
+const CACHE = 'keuangan-umkm-v63-780be36d540c';
 const ASSETS = [
   './', './index.html', './app.js', './erp.js', './unggah.js', './panduan.js', './cloud.js', './firebase-config.js', './manifest.webmanifest',
+  './tampilan.css', './vendor/desain/desain.min.css', './vendor/desain/tema.js',
   './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png', './icons/apple-touch-icon.png', './icons/logo-gmj.png',
 ];
 

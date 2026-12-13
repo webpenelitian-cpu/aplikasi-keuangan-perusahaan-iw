@@ -1097,8 +1097,8 @@ const catLabelEl = id => { const c = catOf(id); return c ? [c.code ? codeEl(c.co
 const accLabelEl = a => [a.code ? codeEl(a.code) : null, a.name];
 // Transaksi yang dihitung sebagai pendapatan/beban di Laba Rugi
 const inLR = t => t.type !== 'transfer' && catOf(t.categoryId)?.lr !== false;
-const statCard = ([l, v, c, sub]) => `<div class="card stat"><div class="label">${l}</div><div class="value ${c}">${v}</div>${sub ? `<div class="muted" style="font-size:12px;margin-top:4px">${sub}</div>` : ''}</div>`;
-const statCardEl = ([l, v, c, sub]) => el('div', {class: 'card stat'}, el('div', {class: 'label'}, l), el('div', {class: 'value ' + c}, v), sub ? el('div', {class: 'muted', style: 'font-size:12px;margin-top:4px'}, sub) : null);
+const statCard = ([l, v, c, sub]) => `<div class="card stat"><div class="stat-label">${l}</div><div class="value ${c}">${v}</div>${sub ? `<div class="muted" style="font-size:12px;margin-top:4px">${sub}</div>` : ''}</div>`;
+const statCardEl = ([l, v, c, sub]) => el('div', {class: 'card stat'}, el('div', {class: 'stat-label'}, l), el('div', {class: 'value ' + c}, v), sub ? el('div', {class: 'muted', style: 'font-size:12px;margin-top:4px'}, sub) : null);
 
 function nextRef(type, date) {
   const p = `${REF_PREFIX[type]}-${date.slice(2, 4)}${date.slice(5, 7)}-`;

@@ -1,0 +1,18 @@
+{
+  "versi": "1.2.0",
+  "tanggal": "2026-12-13",
+  "berkas": {
+    "desain.css": "ba182ca1809ca3d1b5748e101dd1c1d3c4f2e991b5afc9953c26ff458355e6c5",
+    "desain.min.css": "22fc51b6b0dd391847850dd5b5f47c66f93c299edf9e53343c73f240a8910d08",
+    "tema.js": "1f95abd7b48ef6c6f5728f944c3ae1ad591e4f3a4ef6f57c1c8a17cab6e10ae8",
+    "ikon-sprite.html": "aa79bc886cfac40f263f7716f8793d81a445de24d66751ca6da5449c1d3e51f4"
+  },
+  "alat": {
+    "buat_versi.py": "e6a1ab32e75861cfe63c2f1d20243c5e8d9e7d045f7b534c4fe1101628c02b14",
+    "cek_kontras_token.py": "18a6dfea402ae7ac4bf8487143b5db124a8ded7fcf167b52fcbf55547ad8d8a8",
+    "cek_unslop_statis.py": "ff9f6b481eca74005c17ed40490e65b409eaae6d608f3be7b6bd8dc05ec949c7",
+    "jalankan_lighthouse.py": "7e28ed1e2675ae03f7a13a2e52a44358511d5b3ad51ff27e3066822d86f50e94",
+    "turunkan_aksen.py": "13b421866b47cf6005775324faf8abf0232c00eabf4255fa61fb6640c5ac314c",
+    "ukur_halaman.py": "38e8a9c18a5ff0bd2475b1e6a6820293836b865fd2255c173df41ddac822f252"
+  }
+}
