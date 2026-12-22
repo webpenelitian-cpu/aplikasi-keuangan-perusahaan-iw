@@ -205,6 +205,9 @@ dialog .hd { padding: var(--s-12) var(--s-24); border-bottom: 1px solid var(--w-
 dialog .bd { padding: var(--s-24); max-height: 70vh; overflow: auto; }
 dialog .ft { padding: var(--s-12) var(--s-24); border-top: 1px solid var(--w-garis); display: flex; justify-content: flex-end; gap: var(--s-8); flex-wrap: wrap; }
 .notice { background: var(--w-peringatan-lembut); border: 1px solid var(--w-peringatan); color: var(--w-teks); padding: var(--s-12) var(--s-16); border-radius: var(--r-kontrol); margin-bottom: var(--s-16); }
+.dev-box { margin: var(--s-12) 0; }
+.dev-list { list-style: none; margin: 0 0 var(--s-12); padding: 0; }
+.dev-list li { padding: var(--s-8) 0; border-bottom: 1px solid var(--w-garis); overflow-wrap: anywhere; }
 .notice.ok { background: var(--w-sukses-lembut); border-color: var(--w-sukses); }
 .toast { position: fixed; bottom: var(--s-24); right: var(--s-24); background: var(--w-teks); color: var(--w-latar); padding: var(--s-12) var(--s-16); border-radius: var(--r-kontrol); box-shadow: var(--bayangan-2); opacity: 0; transition: opacity var(--gerak-sedang) var(--kurva); pointer-events: none; z-index: 50; }
 .toast.show { opacity: 1; }

@@ -119,6 +119,8 @@ export async function pull() {
 // Bentrok: server sudah berubah sejak versi yang menjadi dasar isi perangkat (`base`). Pengecualian hanya untuk tulisan
 // perangkat ini sendiri yang sampai di server tetapi jawabannya hilang (`sent`: cap kiriman yang pernah dicoba).
 export const clash = (cur, w) => !!cur && cur.updatedAt !== w.base && !(cur.deviceId === w.deviceId && w.sent.includes(cur.updatedAt));
+// Kemampuan klien ini, ditulis di meta. Aturan server menolak klien yang kemampuannya di bawah penulis terakhir (P-0348 B)
+export const PROTO = 1;
 
 // Simpan ke server secara atomik; bila bentrok, penyimpanan ditolak agar perubahan perangkat lain tidak tertimpa
 export async function push(payload, updatedAt, deviceId, base, sent) {
@@ -129,15 +131,31 @@ export async function push(payload, updatedAt, deviceId, base, sent) {
     if (clash(cur, {deviceId, base, sent})) throw err('conflict');
     for (let i = 0; i < n; i++) tx.set(dataDoc('c' + i), {s: payload.slice(i * CHUNK, (i + 1) * CHUNK)});
     for (let i = n; i < (cur?.chunks || 0); i++) tx.delete(dataDoc('c' + i));
-    tx.set(dataDoc('meta'), {chunks: n, updatedAt, deviceId, encrypted: payload.startsWith('{"enc":1')});
+    tx.set(dataDoc('meta'), {chunks: n, updatedAt, deviceId, encrypted: payload.startsWith('{"enc":1'), proto: PROTO});
   });
 }
+
+// Daftar perangkat akun: c99 tidak pernah dipakai potongan data (paling banyak c49) dan tidak ditimpa versi lama. Menulisnya tidak
+// menyentuh meta, jadi sinkron tidak terbangun. Transaksi dipakai karena langsung gagal saat offline, tidak mengantre.
+async function devSet(data) {
+  await F.runTransaction(db, async tx => { tx.set(dataDoc('c99'), {s: '', ...data}, {merge: true}); });
+}
+export async function devices() {
+  const [list, meta] = await Promise.all(['c99', 'meta'].map(id => F.getDocFromServer(dataDoc(id))));
+  const {d, x} = list.data() || {}, m = meta.data();
+  return {d: Object.fromEntries(Object.entries(d || {}).map(([k, e]) => [k, {...e, t: e?.t?.toMillis?.()}])), x: x || {},
+    last: m ? {k: String(m.deviceId).slice(0, 6), t: m.updatedAt, old: !('proto' in m)} : null};
+}
+export const seenDevice = (k, v, n) => devSet({d: {[k]: {v, n, t: F.serverTimestamp()}}, x: {[k]: F.deleteField()}});
+export const hideDevice = (k, a) => devSet({d: {[k]: F.deleteField()}, x: {[k]: a}});
+export const showDevice = k => devSet({x: {[k]: F.deleteField()}});
 
 export async function wipe() {
   const snap = await F.getDoc(dataDoc('meta'));
   const batch = F.writeBatch(db);
   for (let i = 0; i < Math.max(snap.exists() ? snap.data().chunks : 0, 1); i++) batch.delete(dataDoc('c' + i));
   batch.delete(dataDoc('meta'));
+  batch.delete(dataDoc('c99'));
   await batch.commit();
 }
 

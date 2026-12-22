@@ -843,10 +843,42 @@ async function mergeLocalData() {
 // Catatan versi di perangkat ({updatedAt, base, dirty, sent}): `base` = versi server yang menjadi dasar isi perangkat,
 // `dirty` = ada isian yang belum terkirim. Jam perangkat tidak pernah dipakai untuk memutuskan isi mana yang menang.
 const REMOTE = {
+  NEED: 69,    // versi yang harus dipakai semua perangkat sebelum aturan server menolak versi lama (P-0348 B)
+  devs: null,  // daftar perangkat dari server
+  // Penanda perangkat ini di server: paling banyak sekali sehari atau saat versi berubah. Kegagalan hanya dicatat
+  async seen(force) {
+    if (company || !navigator.onLine) return;
+    const key = storeKey + '-tanda', now = APP_VERSION + '|' + new Date().toDateString();
+    if (!force && localStorage.getItem(key) === now) return;
+    let note = now;
+    try { await Cloud.seenDevice(DLG.devOwn(), APP_VERSION, DLG.devKind(navigator.userAgent)); } catch (e) { note = 'gagal|' + (e?.code || 'jaringan'); }
+    try { localStorage.setItem(key, note); } catch { /* penyimpanan penuh: ditulis lagi saat dibuka berikutnya */ }
+  },
+  async devLoad() {
+    REMOTE.devs = {busy: true};
+    const focus = REMOTE.devPaint();
+    try {
+      let r = await Cloud.devices();
+      if (!DLG.devMarks(r.d).has(DLG.devOwn())) { await REMOTE.seen(true); r = await Cloud.devices(); }
+      REMOTE.devs = r;
+    } catch { REMOTE.devs = {fail: true}; }
+    REMOTE.devPaint();
+    if (focus && document.activeElement === document.body) $('devBox')?.querySelector('[data-act=devRefresh]').focus();
+  },
+  // Menggambar ulang daftar; mengembalikan apakah fokus papan ketik ada di dalamnya. Terkunci di tengah jalan: tidak ada yang digambar
+  devPaint() {
+    const box = $('devBox'), focus = !!box?.contains(document.activeElement);
+    if (box && state) box.replaceWith(DLG.devBox());
+    return focus;
+  },
+  async devMark(run) {
+    try { await run(); } catch { toast('Belum bisa disimpan. Coba lagi saat online.'); }
+    return REMOTE.devLoad();
+  },
   SKIP: Symbol('lewati'), RELOAD: Symbol('muat-ulang'),
   out: null,  // isi terakhir tab ini {payload, updatedAt}; penyimpanan perangkat dipakai bersama tab lain
   sent: [],   // cap kiriman yang sudah dicoba sejak `base`
-  busy: null, held: false,
+  busy: null, held: false, denied: false,
   mine: 0,       // cap isian terakhir di penyimpanan perangkat yang berasal dari tab ini
   loose: false,  // isian terakhir tab ini belum ada di penyimpanan perangkat maupun server
   stale: meta => !state || dirty || meta.updatedAt === syncBase,
@@ -869,6 +901,7 @@ const REMOTE = {
       REMOTE.done(updatedAt);
     } catch (e) {
       if (e?.code === 'conflict') return resolveConflict();
+      if (e?.code === 'permission-denied') return REMOTE.refuse();
       return REMOTE.later('Gagal menyimpan ke server — dicoba lagi otomatis.');
     }
     if (dirty) return REMOTE.push(); // ada isian baru selama pengiriman
@@ -876,13 +909,27 @@ const REMOTE = {
     if (localMergePending && state) finishLocalMerge();
   },
   done(updatedAt) {
-    syncBase = updatedAt; REMOTE.sent = []; REMOTE.held = false;
+    const told = REMOTE.held === 'refused';
+    syncBase = updatedAt; REMOTE.sent = []; REMOTE.held = REMOTE.denied = false;
     dirty = REMOTE.out.updatedAt !== updatedAt;
     if (!dirty) REMOTE.loose = false;
     if (readMeta().updatedAt === updatedAt) writeMeta({updatedAt, base: updatedAt, dirty: false});
     REMOTE.drop(updatedAt);
+    if (told && state) renderAccount();
   },
-  later(msg) { dirty = true; setSync(msg); clearTimeout(pushTimer); pushTimer = setTimeout(pushNow, 15000); },
+  later(msg, wait = 15000) { dirty = true; setSync(msg); clearTimeout(pushTimer); pushTimer = setTimeout(pushNow, wait); },
+  // Aturan server menolak: biasanya versi aplikasi ini lebih lama daripada yang terakhir menulis ke server
+  // Penolakan pertama bisa hanya sesaat (sesi masuk atau App Check diperbarui), jadi dicoba sekali lagi dulu
+  refuse() {
+    if (!REMOTE.denied) { REMOTE.denied = true; return REMOTE.later('Gagal menyimpan ke server — dicoba lagi otomatis.', 4000); }
+    const first = REMOTE.held !== 'refused';
+    REMOTE.held = 'refused';
+    REMOTE.later(REMOTE.refused(), 60000);
+    if (first && state) { REMOTE.badge(); renderAccount(); }
+  },
+  refused: () => REMOTE.loose
+    ? 'Server menolak kiriman ini, dan isian terakhir juga belum tersimpan di perangkat. Jangan tutup atau muat ulang aplikasi; unduh backup di Atur dulu.'
+    : 'Server menolak kiriman ini, biasanya karena versi aplikasi di perangkat ini sudah lama. Isian tetap ada di perangkat ini. Unduh backup di Atur, lalu muat ulang aplikasi saat online. Jangan keluar dari akun.',
   async pull() {
     try { const r = await Cloud.pull(); return r?.fromCache ? null : r; } catch { return null; }
   },
@@ -907,7 +954,7 @@ const REMOTE = {
   accept({r, d}) {
     if (!REMOTE.guard(r.updatedAt)) return false;
     try { localStorage.setItem(storeKey, r.payload); } catch { return false; }
-    syncBase = REMOTE.mine = r.updatedAt; dirty = REMOTE.held = REMOTE.loose = false; REMOTE.sent = [];
+    syncBase = REMOTE.mine = r.updatedAt; dirty = REMOTE.held = REMOTE.denied = REMOTE.loose = false; REMOTE.sent = [];
     REMOTE.out = {payload: r.payload, updatedAt: r.updatedAt};
     writeMeta({updatedAt: r.updatedAt, base: r.updatedAt, dirty: false});
     if (d === REMOTE.RELOAD) { location.reload(); return true; }
@@ -1108,7 +1155,7 @@ function showLock(env) {
     const copies = conflictKeys();
     if (!confirm(`Hapus SEMUA data keuangan di perangkat ini${cloudUser ? ' dan di server' : ''}${copies.length ? `, termasuk ${copies.length} salinan dari konflik sinkron` : ''}? Data hanya bisa kembali dari file backup.`)) return;
     if (prompt('Ketik HAPUS untuk konfirmasi') !== 'HAPUS') return;
-    [storeKey, metaKey(), ...copies].forEach(k => localStorage.removeItem(k)); setLockInfo({fails: 0, until: 0});
+    [storeKey, metaKey(), storeKey + '-tanda', ...copies].forEach(k => localStorage.removeItem(k)); setLockInfo({fails: 0, until: 0});
     // Di mode akun, salinan di server juga dihapus agar tidak terunduh lagi
     (cloudUser ? Cloud.wipe().catch(() => {}) : Promise.resolve()).then(() => location.reload());
   };
@@ -1155,7 +1202,7 @@ function markActive(force) {
 const companyCopies = () => Object.keys(localStorage).filter(k => [':co:', ':co-of:', ':uname:'].some(p => k.startsWith(KEY + p)));
 // Salinan bentrok tidak ikut dihapus: pengguna belum tentu sudah melihatnya, dan isinya tidak ada di server
 function leaveDevice() {
-  [storeKey, metaKey(), LAST_UID_KEY, ACTIVE_KEY, ...companyCopies()].forEach(k => localStorage.removeItem(k));
+  [storeKey, metaKey(), storeKey + '-tanda', LAST_UID_KEY, ACTIVE_KEY, ...companyCopies()].forEach(k => localStorage.removeItem(k));
   try { sessionStorage.setItem(IDLE_NOTE_KEY, '1'); } catch { /* penyimpanan peramban tidak tersedia (mode privat/kuota penuh): lanjut tanpa menyimpan */ }
   location.reload();
 }
@@ -2414,8 +2461,9 @@ function renderAccount() {
     el('div', {class: 'muted', style: 'font-size:12px;margin-bottom:10px'}, vault
       ? 'Data dienkripsi di perangkat sebelum dikirim, sehingga server pun tidak bisa membacanya.'
       : 'Tips: pasang kata sandi di kartu Keamanan agar data dienkripsi sebelum dikirim ke server.'),
-    REMOTE.held && el('div', {class: 'notice'}, 'Unduh backup atau salinan di bawah, hapus salinan lama, lalu tekan Sinkron sekarang. Atau ', el('button', {class: 'btn sm', 'data-act': 'useServer'}, 'Pakai data server')),
+    REMOTE.held === 'refused' ? el('div', {class: 'notice'}, REMOTE.refused()) : REMOTE.held && el('div', {class: 'notice'}, 'Unduh backup atau salinan di bawah, hapus salinan lama, lalu tekan Sinkron sekarang. Atau ', el('button', {class: 'btn sm', 'data-act': 'useServer'}, 'Pakai data server')),
     conflicts.length ? el('div', {class: 'notice'}, 'Salinan dari konflik sinkron (data perangkat ini yang tidak terkirim; bisa dibuka lewat Pulihkan): ', conflicts.flatMap((k, i) => [i ? ' ' : '', DLG.copyBtn(k.split('-konflik-')[1])]), ' ', el('button', {class: 'btn sm danger', 'data-act': 'clearConflicts'}, 'Hapus salinan')) : null,
+    !company && DLG.devBox(),
     el('details', {class: 'team-adv', style: 'margin:6px 0 12px'},
       el('summary', {class: 'muted', style: 'cursor:pointer'}, 'Lanjutan: perusahaan bersama & anggota tim' + (company ? ' · aktif' : ' · tidak dipakai')),
       el('p', {class: 'muted', style: 'font-size:12px;margin:8px 0'}, 'PT GM Musara Jaya dijalankan satu pemilik, dibantu tim AI di komputer. Bagian ini hanya perlu dibuka bila suatu saat ada karyawan atau CEO yang ikut memakai aplikasi dengan akunnya sendiri.'),
@@ -2667,6 +2715,13 @@ const ACTIONS = {
   goAccount: () => { goView('pengaturan'); $('accountBox').scrollIntoView({block: 'center'}); },
   dlConflict: ts => { const raw = localStorage.getItem(`${storeKey}-konflik-${ts}`); if (raw) download(raw, `salinan-konflik-${ts}.json`, 'application/json'); },
   clearConflicts: () => { if (confirm('Hapus semua salinan konflik di perangkat ini?')) { conflictKeys().forEach(k => localStorage.removeItem(k)); renderAll(); return pushNow(); } },
+  devRefresh: () => REMOTE.devLoad(),
+  devHide: k => {
+    const r = DLG.devRows(REMOTE.devs).find(x => x.k === k);
+    if (!r || r.own || r.old || !confirm(`Tandai perangkat berkode ${r.k} sebagai tidak dipakai lagi? Lakukan hanya bila perangkat itu sudah dijual, rusak, atau data perambannya sudah dihapus. Perangkat itu tidak lagi dihitung, dan muncul kembali bila mengubah data atau dibuka dengan versi baru.`)) return;
+    return REMOTE.devMark(() => Cloud.hideDevice(r.k, r.a));
+  },
+  devShow: k => REMOTE.devMark(() => Cloud.showDevice(k)),
   logout: async () => {
     if (!confirm('Keluar dari akun? Salinan data di perangkat ini dihapus; data tetap aman di server dan muncul lagi saat Anda masuk.')) return;
     if (dirty) await pushNow();
@@ -2674,7 +2729,7 @@ const ACTIONS = {
     const unsent = dirty || !REMOTE.guard() || (company && (ownUnsent || !await Cloud.flush()));
     if (unsent && !confirm('Ada perubahan yang BELUM tersimpan ke server (offline?). Tetap keluar dan buang perubahan itu?')) return;
     // Di mode perusahaan, data pribadi akun ini masih ada di perangkat dan ikut dihapus
-    const mine = Object.keys(localStorage).filter(k => k === own || k === own + '-meta' || k.startsWith(own + '-konflik-'));
+    const mine = Object.keys(localStorage).filter(k => k === own || k === own + '-meta' || k === own + '-tanda' || k.startsWith(own + '-konflik-'));
     const copies = mine.filter(k => k.includes('-konflik-')).length;
     if (copies && !confirm(`Ada ${copies} salinan dari konflik sinkron yang hanya ada di perangkat ini. Keluar akan menghapusnya. Unduh dulu di Atur → Akun bila masih diperlukan. Tetap keluar?`)) return;
     await Cloud.signOut().catch(() => {});
@@ -2688,7 +2743,7 @@ const ACTIONS = {
     if (prompt(`Ketik username Anda (${cloudInfo.username}) untuk konfirmasi`) !== cloudInfo.username) return toast('Konfirmasi tidak cocok');
     try {
       await Cloud.deleteAccount(cloudInfo.username);
-      [storeKey, metaKey(), LAST_UID_KEY, ACTIVE_KEY, ...conflictKeys(), ...companyCopies()].forEach(k => localStorage.removeItem(k));
+      [storeKey, metaKey(), storeKey + '-tanda', LAST_UID_KEY, ACTIVE_KEY, ...conflictKeys(), ...companyCopies()].forEach(k => localStorage.removeItem(k));
       alert('Akun dan data di server sudah dihapus.');
       location.reload();
     } catch (e) {
@@ -5034,6 +5089,80 @@ Object.assign(DLG, {
     return username;
   },
   // Tombol unduh satu salinan bentrok; id = waktu, diikuti jumlah catatan yang berbeda (salinan sebelum Versi 68 tanpa jumlah)
+  /* Daftar perangkat akun (P-0348 B). Isi dokumen server tidak dipercaya: kunci, versi, waktu, dan jenis disaring */
+  DEV_OS: [[/iPhone|iPad/, 'iphone', 'iPhone/iPad'], [/Android/, 'android', 'Android'], [/Windows/, 'windows', 'Windows'], [/Mac OS/, 'mac', 'Mac'], [/Linux|CrOS/, 'linux', 'Linux'], [/./, 'lain', 'perangkat lain']],
+  DEV_APP: [[/Edg/, 'edge', 'Edge'], [/Firefox|FxiOS/, 'firefox', 'Firefox'], [/SamsungBrowser/, 'samsung', 'Samsung Internet'], [/Chrome|CriOS/, 'chrome', 'Chrome'], [/Safari/, 'safari', 'Safari'], [/./, 'lain', 'Peramban lain']],
+  devOwn: () => deviceId.slice(0, 6),
+  devKind: ua => [DLG.DEV_APP, DLG.DEV_OS].map(t => t.find(([re]) => re.test(ua || '-'))[1]).join('-'),
+  devName(n) {
+    const [a, o] = String(n).split('-'), label = (t, c) => (t.find(x => x[1] === c) || t.at(-1))[2];
+    return label(DLG.DEV_APP, a) + ' di ' + label(DLG.DEV_OS, o);
+  },
+  devDate: t => new Date(t).toLocaleDateString('id-ID', {day: 'numeric', month: 'short', year: 'numeric'}),
+  devMarks(d) {
+    const sah = ([k, e]) => /^[\w-]{1,6}$/.test(k) && /^\d{1,4}$/.test(e?.v) && Number.isFinite(e.t);
+    return new Map(d && typeof d === 'object' ? Object.entries(d).filter(sah).slice(0, 40) : []);
+  },
+  // Kode perangkat di jejak audit -> waktu perubahan terakhirnya
+  devAudit() {
+    const m = new Map();
+    for (const a of state.audit) {
+      const k = String(a.by).split('/').at(-1), t = Date.parse(a.ts) || 0;
+      if (/^[\w-]{6}$/.test(k) && t >= (m.get(k) || 0)) m.set(k, t);
+    }
+    return m;
+  },
+  // `old`: isi server terakhir disimpan versi lama. Tidak dibandingkan dengan waktu penanda: aturan server baru melindungi sesudah ada simpanan versi baru
+  devRows(raw) {
+    const marks = DLG.devMarks(raw.d), audit = DLG.devAudit(), last = /^[\w-]{1,6}$/.test(raw.last?.k) ? raw.last : null, own = DLG.devOwn();
+    return [...new Set([own, ...marks.keys(), ...(last ? [last.k] : []), ...audit.keys()])].map(k => {
+      const m = marks.get(k), a = audit.get(k) || 0, r = {k, a, own: k === own, old: last?.k === k && !!last.old};
+      Object.assign(r, r.own ? {v: APP_VERSION, n: DLG.devKind(navigator.userAgent), t: Date.now()} : m);
+      r.gone = !r.v && !r.old && raw.x?.[k] === a;
+      r.fresh = !!r.v && Date.now() - r.t < 30 * 864e5; // lama tidak dibuka = belum terlihat, bukan dianggap sudah
+      r.ok = r.fresh && !r.old && +r.v >= REMOTE.NEED;
+      return r;
+    });
+  },
+  devState(r) {
+    if (r.old) return ['warn', r.v ? 'Simpanan versi lama' : 'Masih versi lama'];
+    if (!r.fresh) return ['warn', 'Belum terlihat'];
+    return r.ok ? ['in', 'Versi ' + r.v] : ['warn', 'Masih Versi ' + r.v];
+  },
+  devNote(r) {
+    if (r.old) return 'Data di server terakhir disimpan dengan versi lama dari perangkat ini. Perbarui, tutup semua tab lamanya, lalu simpan satu perubahan dari versi baru.';
+    if (r.own) return 'Sedang dipakai.';
+    if (r.v) return 'Terakhir dibuka ' + DLG.devDate(r.t) + (r.fresh ? '.' : '. Lebih dari 30 hari tidak dibuka.');
+    return (r.a ? 'Terakhir mengubah data ' + DLG.devDate(r.a) + '. ' : '') + 'Mungkin masih versi lama.';
+  },
+  devItem(r) {
+    const [tone, text] = DLG.devState(r);
+    return el('li', {'data-dev': r.k},
+      el('div', null, el('b', null, r.v ? DLG.devName(r.n) : 'Perangkat tidak dikenal'), ' · kode ' + r.k + ' ', r.own && el('span', {class: 'badge tr'}, 'Perangkat ini'), ' ', el('span', {class: 'badge ' + tone}, text)),
+      el('div', {class: 'muted'}, DLG.devNote(r)),
+      !r.own && !r.ok && !r.old && el('button', {class: 'btn sm', 'data-act': 'devHide', 'data-id': r.k, 'aria-label': 'Tidak dipakai lagi: perangkat berkode ' + r.k}, 'Tidak dipakai lagi'));
+  },
+  devSum(raw, rows, gone) {
+    const yes = rows.filter(r => r.ok).length, sure = raw.last?.old === false && Object.keys(raw.d || {}).length <= 40;
+    return el('div', {id: 'devSum', class: 'notice' + (sure && yes === rows.length ? ' ok' : ''), role: 'status'},
+      `${yes} dari ${rows.length} perangkat yang dikenal sudah memakai Versi ${REMOTE.NEED} atau lebih baru.` + (gone.length ? ` ${gone.length} ditandai tidak dipakai lagi dan tidak dihitung.` : '') + (sure ? '' : ' Daftar ini belum bisa dijadikan bukti.'));
+  },
+  devList(raw) {
+    const all = DLG.devRows(raw), rows = all.filter(r => !r.gone), gone = all.filter(r => r.gone);
+    const failed = (localStorage.getItem(storeKey + '-tanda') || '').startsWith('gagal|');
+    return [DLG.devSum(raw, rows, gone), el('ul', {class: 'dev-list'}, rows.map(DLG.devItem)),
+      gone.length > 0 && el('details', null, el('summary', null, `Ditandai tidak dipakai lagi (${gone.length})`),
+        el('ul', {class: 'dev-list'}, gone.map(r => el('li', null, 'kode ' + r.k + ' ', el('button', {class: 'btn sm', 'data-act': 'devShow', 'data-id': r.k, 'aria-label': 'Kembalikan ke daftar: perangkat berkode ' + r.k}, 'Kembalikan ke daftar'))))),
+      failed && el('p', null, 'Penanda perangkat ini belum terkirim ke server. Dicoba lagi saat aplikasi dibuka.')];
+  },
+  devBox() {
+    if (!REMOTE.devs) REMOTE.devLoad();
+    const raw = REMOTE.devs;
+    return el('section', {id: 'devBox', class: 'dev-box'}, el('h3', null, 'Perangkat akun ini'),
+      raw.busy ? el('p', {role: 'status'}, 'Memeriksa perangkat…') : raw.fail ? el('p', {role: 'status'}, 'Daftar perangkat belum bisa dimuat. Periksa internet, lalu tekan Periksa lagi.') : DLG.devList(raw),
+      el('p', {class: 'muted'}, 'Daftar ini tidak membuktikan bahwa tidak ada perangkat lain. Perangkat versi lama hanya muncul bila pernah mengubah data. Buka aplikasi sekali saat online di setiap perangkat, tutup tab lainnya, lalu tekan Periksa lagi. Jenis peramban, versi aplikasi, dan tanggalnya disimpan di server tanpa enkripsi.'),
+      el('button', {class: 'btn sm', 'data-act': 'devRefresh', disabled: raw.busy || null}, 'Periksa lagi'));
+  },
   copyBtn(id) {
     const [ts, n] = id.split('-');
     return el('button', {class: 'btn sm', 'data-act': 'dlConflict', 'data-id': id}, new Date(+ts).toLocaleString('id-ID') + (n ? ` · ${n} catatan` : ''));
@@ -5088,6 +5217,7 @@ async function openAccount(user) {
   const reachable = await DLG.accPull();
   setSync(reachable ? 'Tersinkron dengan server' : 'Tidak terhubung ke server — perubahan disinkron saat online.');
   Cloud.watch(applyRemote);
+  if (reachable) REMOTE.seen(); // sengaja tidak ditunggu
   openStore(storeKey);
 }
 
