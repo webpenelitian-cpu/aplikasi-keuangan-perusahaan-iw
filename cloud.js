@@ -112,17 +112,21 @@ export async function pull() {
   if (!meta.exists()) return null;
   const m = meta.data();
   const parts = await Promise.all(Array.from({length: m.chunks}, (_, i) => F.getDoc(dataDoc('c' + i))));
-  return {payload: parts.map(p => p.data()?.s || '').join(''), updatedAt: m.updatedAt, deviceId: m.deviceId};
+  // fromCache: server tidak terjangkau dan isinya hanya salinan lama di perangkat
+  return {payload: parts.map(p => p.data()?.s || '').join(''), updatedAt: m.updatedAt, deviceId: m.deviceId, fromCache: [meta, ...parts].some(p => p.metadata.fromCache)};
 }
 
-// Simpan ke server secara atomik. `base` = versi server terakhir yang diketahui perangkat ini;
-// bila server sudah diubah perangkat lain sejak itu, penyimpanan ditolak (konflik) agar tidak menimpa data.
-export async function push(payload, updatedAt, deviceId, base) {
+// Bentrok: server sudah berubah sejak versi yang menjadi dasar isi perangkat (`base`). Pengecualian hanya untuk tulisan
+// perangkat ini sendiri yang sampai di server tetapi jawabannya hilang (`sent`: cap kiriman yang pernah dicoba).
+export const clash = (cur, w) => !!cur && cur.updatedAt !== w.base && !(cur.deviceId === w.deviceId && w.sent.includes(cur.updatedAt));
+
+// Simpan ke server secara atomik; bila bentrok, penyimpanan ditolak agar perubahan perangkat lain tidak tertimpa
+export async function push(payload, updatedAt, deviceId, base, sent) {
   const n = Math.max(1, Math.ceil(payload.length / CHUNK));
   await F.runTransaction(db, async tx => {
     const snap = await tx.get(dataDoc('meta'));
     const cur = snap.exists() ? snap.data() : null;
-    if (cur && cur.updatedAt !== base && cur.deviceId !== deviceId) throw err('conflict');
+    if (clash(cur, {deviceId, base, sent})) throw err('conflict');
     for (let i = 0; i < n; i++) tx.set(dataDoc('c' + i), {s: payload.slice(i * CHUNK, (i + 1) * CHUNK)});
     for (let i = n; i < (cur?.chunks || 0); i++) tx.delete(dataDoc('c' + i));
     tx.set(dataDoc('meta'), {chunks: n, updatedAt, deviceId, encrypted: payload.startsWith('{"enc":1')});

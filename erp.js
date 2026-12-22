@@ -3,7 +3,7 @@
 /* Modul ERP: perusahaan bersama (banyak pengguna), penjualan & CRM, pembelian & gudang, akuntansi lanjutan, dan SDM lanjutan.
    Berkas ini dimuat setelah app.js dan memakai fungsi serta data yang sama. */
 
-const APP_VERSION = '67'; // ikut tertulis di nama CACHE sw.js lewat tests/alat/sw-versi.js
+const APP_VERSION = '68'; // ikut tertulis di nama CACHE sw.js lewat tests/alat/sw-versi.js
 const ROLES = {owner: 'Pimpinan', finance: 'Keuangan', sales: 'Penjualan', warehouse: 'Gudang & pembelian', hr: 'SDM', viewer: 'Hanya lihat'};
 const ROLE_VIEWS = {sales: ['dashboard', 'transaksi', 'jualbeli', 'erp', 'hutang', 'unggah', 'laporan', 'panduan', 'pengaturan'], warehouse: ['dashboard', 'transaksi', 'jualbeli', 'erp', 'hutang', 'unggah', 'laporan', 'panduan', 'pengaturan'],
   hr: ['dashboard', 'karyawan', 'unggah', 'laporan', 'panduan', 'pengaturan'], viewer: ['dashboard', 'laporan', 'panduan', 'pengaturan']};
@@ -334,6 +334,7 @@ Object.assign(ACTIONS, {
     if (!confirm('Seluruh data di akun ini akan disalin ke perusahaan bersama. Anggota dapat melihat data sesuai perannya, dan kata sandi enkripsi perangkat tidak dipakai lagi untuk data ini. Salinan pribadi tetap tersimpan. Lanjutkan?')) return;
     try {
       await saving; if (dirty) await pushNow();
+      if (dirty) return toast('Ada isian yang belum tersimpan di server. Selesaikan dulu di Atur → Akun, lalu ulangi.');
       await Cloud.createCompany(name.trim().slice(0, 120), myUsername());
       toast('Perusahaan dibuat. Memuat ulang…'); setTimeout(() => location.reload(), 1000); // data disalin saat aplikasi terbuka kembali
     } catch (e) { toast(cloudErrMsg(e, 'permission-denied', 'Ditolak server: aturan Firestore terbaru belum dipasang.', 'Gagal membuat perusahaan: ')); }

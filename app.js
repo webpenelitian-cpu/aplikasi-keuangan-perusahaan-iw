@@ -539,8 +539,8 @@ const deviceId = (() => {
 })();
 const metaKey = () => storeKey + '-meta';
 function readMeta() { try { return JSON.parse(localStorage.getItem(metaKey())) || {updatedAt: 0}; } catch { return {updatedAt: 0}; } }
-const writeMeta = updatedAt => localStorage.setItem(metaKey(), JSON.stringify({updatedAt}));
-// Salinan pengaman (konflik sinkron, data rusak) dibatasi 3 terakhir agar ruang penyimpanan perangkat tidak penuh
+const writeMeta = meta => localStorage.setItem(metaKey(), JSON.stringify(meta));
+// Salinan pengaman (data rusak) dibatasi 3 terakhir agar ruang penyimpanan perangkat tidak penuh
 // dan penyimpanan data utama tidak ikut gagal
 const COPY_KEEP = 3;
 function keepCopy(prefix, value) {
@@ -565,20 +565,8 @@ async function pushNow() {
   clearTimeout(pushTimer);
   if (!cloudUser || !dirty) return;
   if (!navigator.onLine) return setSync('Offline — perubahan disinkron otomatis saat online.');
-  try {
-    await saving;
-    dirty = false;
-    const updatedAt = readMeta().updatedAt;
-    await Cloud.push(localStorage.getItem(storeKey) || '', updatedAt, deviceId, syncBase);
-    syncBase = updatedAt;
-    setSync('Tersimpan di server · ' + new Date().toLocaleTimeString('id-ID', {hour: '2-digit', minute: '2-digit'}));
-    if (localMergePending && !dirty) finishLocalMerge();
-  } catch (e) {
-    if (e?.code === 'conflict') return resolveConflict();
-    dirty = true;
-    setSync('Gagal menyimpan ke server — dicoba lagi otomatis.');
-    pushTimer = setTimeout(pushNow, 15000);
-  }
+  REMOTE.busy ||= REMOTE.push().finally(() => { REMOTE.busy = null; });
+  return REMOTE.busy;
 }
 addEventListener('online', () => { if (dirty) pushNow(); });
 // Penanda koneksi di kepala halaman: pengguna tahu isiannya tersimpan di perangkat dan akan dikirim nanti
@@ -587,18 +575,24 @@ addEventListener('online', () => { netBadge(); if (company) setSync('Kembali onl
 addEventListener('offline', () => { netBadge(); setSync('Offline: perubahan tersimpan di perangkat dan dikirim otomatis saat online.'); });
 addEventListener('DOMContentLoaded', netBadge);
 
-// Server punya versi lebih baru dari perangkat lain: data perangkat ini diamankan sebagai salinan, lalu versi server dipakai.
+// Server sudah diubah perangkat lain: isian perangkat ini disimpan sebagai salinan, lalu versi server dipakai.
+// Isi yang sama persis tidak disalin dan tidak diberitahukan.
 async function resolveConflict() {
-  keepCopy(`${storeKey}-konflik-`, localStorage.getItem(storeKey) || '');
-  dirty = false;
-  await applyRemote(null, true);
+  const f = state && await REMOTE.fetch(); // selama layar terkunci, bentrok menunggu sampai dibuka
+  if (!f) return REMOTE.later('BELUM tersimpan: data di server berubah dan belum bisa dimuat — dicoba lagi otomatis.');
+  const mine = REMOTE.out.updatedAt, n = REMOTE.differ(state, f.d), key = n === 0 ? '' : REMOTE.keep(REMOTE.out.payload, n, REMOTE.out.updatedAt);
+  if (n !== 0 && !key) return REMOTE.hold();
+  if (!REMOTE.accept(f)) return REMOTE.hold(); // salinannya dibiarkan: mungkin satu-satunya yang ada di perangkat
+  if (n === 0) REMOTE.drop(mine);
+  REMOTE.badge();
+  setSync(n === 0 ? 'Tersinkron dengan server' : `Versi server dipakai. ${n} catatan yang berbeda dari perangkat ini ada di salinan di bawah.`);
   // Penggabungan data tanpa akun yang tertolak diulang di atas versi server terbaru
   if (localMergePending) {
     localMergePending = false; mergeAgain = true;
     if (!mergeBusy) mergeLocalData();
     return;
   }
-  toast('Data diubah di perangkat lain. Versi server dipakai; perubahan Anda disimpan sebagai salinan (Atur → Akun).');
+  if (n !== 0) toast(`Data diubah di perangkat lain. Versi server dipakai; ${n} catatan yang berbeda disimpan sebagai salinan (Atur → Akun).`);
 }
 
 /* ---------- Penggabungan data mode tanpa akun ke akun ----------
@@ -845,13 +839,52 @@ async function mergeLocalData() {
   if (mergeAgain) await mergeLocalData();
 }
 
-// Perubahan dari perangkat lain (data yang lebih baru di server)
+// Perubahan dari perangkat lain dan bentrok sinkron.
+// Catatan versi di perangkat ({updatedAt, base, dirty, sent}): `base` = versi server yang menjadi dasar isi perangkat,
+// `dirty` = ada isian yang belum terkirim. Jam perangkat tidak pernah dipakai untuk memutuskan isi mana yang menang.
 const REMOTE = {
   SKIP: Symbol('lewati'), RELOAD: Symbol('muat-ulang'),
-  stale: meta => !state || dirty || meta.deviceId === deviceId || !(meta.updatedAt > readMeta().updatedAt),
-  async pull(force) {
-    let r; try { r = await Cloud.pull(); } catch { return null; }
-    return !r || (!force && dirty) ? null : r;
+  out: null,  // isi terakhir tab ini {payload, updatedAt}; penyimpanan perangkat dipakai bersama tab lain
+  sent: [],   // cap kiriman yang sudah dicoba sejak `base`
+  busy: null, held: false,
+  mine: 0,       // cap isian terakhir di penyimpanan perangkat yang berasal dari tab ini
+  loose: false,  // isian terakhir tab ini belum ada di penyimpanan perangkat maupun server
+  stale: meta => !state || dirty || meta.updatedAt === syncBase,
+  // Dasar versi diambil dari catatan perangkat (server tidak terjangkau)
+  recall() {
+    const m = readMeta();
+    const payload = localStorage.getItem(storeKey) || '';
+    syncBase = payload ? m.base : null; // tanpa isi, perangkat belum punya dasar apa pun; undefined hanya untuk catatan Versi 67
+    REMOTE.sent = m.sent || [];
+    REMOTE.out = {payload, updatedAt: m.updatedAt};
+    REMOTE.mine = m.updatedAt;
+  },
+  async push() {
+    try {
+      await saving;
+      const {payload, updatedAt} = REMOTE.out;
+      if (!REMOTE.sent.includes(updatedAt)) REMOTE.sent = [...REMOTE.sent.slice(-19), updatedAt];
+      if (readMeta().updatedAt === updatedAt) writeMeta({updatedAt, base: syncBase, dirty: true, sent: REMOTE.sent});
+      await Cloud.push(payload, updatedAt, deviceId, syncBase, REMOTE.sent);
+      REMOTE.done(updatedAt);
+    } catch (e) {
+      if (e?.code === 'conflict') return resolveConflict();
+      return REMOTE.later('Gagal menyimpan ke server — dicoba lagi otomatis.');
+    }
+    if (dirty) return REMOTE.push(); // ada isian baru selama pengiriman
+    setSync('Tersimpan di server · ' + new Date().toLocaleTimeString('id-ID', {hour: '2-digit', minute: '2-digit'}));
+    if (localMergePending && state) finishLocalMerge();
+  },
+  done(updatedAt) {
+    syncBase = updatedAt; REMOTE.sent = []; REMOTE.held = false;
+    dirty = REMOTE.out.updatedAt !== updatedAt;
+    if (!dirty) REMOTE.loose = false;
+    if (readMeta().updatedAt === updatedAt) writeMeta({updatedAt, base: updatedAt, dirty: false});
+    REMOTE.drop(updatedAt);
+  },
+  later(msg) { dirty = true; setSync(msg); clearTimeout(pushTimer); pushTimer = setTimeout(pushNow, 15000); },
+  async pull() {
+    try { const r = await Cloud.pull(); return r?.fromCache ? null : r; } catch { return null; }
   },
   // Isi server -> data polos; RELOAD bila halaman harus dimuat ulang, SKIP bila tidak terbaca
   async open(payload) {
@@ -859,35 +892,150 @@ const REMOTE = {
     if (isEnvelope(d)) {
       if (!vault) return REMOTE.RELOAD;
       try { d = await unseal(vault.key, d); } catch { return REMOTE.RELOAD; } // kata sandi diganti di perangkat lain
-    } else vault = null;
-    return +d?.version > DATA_VERSION ? REMOTE.RELOAD : d; // perangkat lain memakai versi aplikasi lebih baru
+    }
+    if (+d?.version > DATA_VERSION) return REMOTE.RELOAD; // perangkat lain memakai versi aplikasi lebih baru
+    try { return sanitizeState(d); } catch { return REMOTE.SKIP; }
+  },
+  // Versi server siap dipakai {r, d}, atau null. Penyimpanan yang masih berjalan ditunggu dulu, jadi sesudah ini
+  // REMOTE.out dan state memuat isian terakhir pengguna
+  async fetch() {
+    const r = await REMOTE.pull(), d = r ? await REMOTE.open(r.payload) : REMOTE.SKIP;
+    for (let s; s !== saving;) { s = saving; await s; }
+    return d === REMOTE.SKIP || !state ? null : {r, d}; // layar terkunci selama membaca: tidak dipakai
+  },
+  // Memakai versi server; false bila penyimpanan perangkat menolak (isi lama tetap utuh)
+  accept({r, d}) {
+    if (!REMOTE.guard(r.updatedAt)) return false;
+    try { localStorage.setItem(storeKey, r.payload); } catch { return false; }
+    syncBase = REMOTE.mine = r.updatedAt; dirty = REMOTE.held = REMOTE.loose = false; REMOTE.sent = [];
+    REMOTE.out = {payload: r.payload, updatedAt: r.updatedAt};
+    writeMeta({updatedAt: r.updatedAt, base: r.updatedAt, dirty: false});
+    if (d === REMOTE.RELOAD) { location.reload(); return true; }
+    if (vault && !isEnvelope(JSON.parse(r.payload))) {
+      vault = null; // pesannya muncul setelah pesan dari pemanggil
+      setTimeout(() => toast('Kata sandi data tidak lagi terpasang karena versi server tidak terenkripsi. Pasang ulang di Atur → Keamanan.'), 3300);
+    }
+    state = d; migrate();
+    document.querySelectorAll('dialog[open]').forEach(x => x.close());
+    renderAll();
+    return true;
+  },
+  // Isi buku per catatan dalam bentuk yang sama, supaya dua versi bisa dibandingkan
+  records(s) {
+    const now = state;
+    try { state = sanitizeState(JSON.parse(JSON.stringify(s))); migrate(); return flatten(state).set('keamanan', {json: JSON.stringify(state.security)}); } finally { state = now; }
+  },
+  // Banyaknya catatan yang berbeda; 0 hanya bila isinya sama persis. Jejak audit tidak ikut dihitung kecuali hanya itu bedanya
+  differ(mine, theirs) {
+    if (theirs === REMOTE.RELOAD) return '';
+    const a = REMOTE.records(mine), b = REMOTE.records(theirs);
+    const beda = [...new Set([...a.keys(), ...b.keys()])].filter(k => a.get(k)?.json !== b.get(k)?.json);
+    return beda.filter(k => !k.startsWith('audit/')).length || beda.length;
+  },
+  // Salinan bentrok tidak pernah menggusur salinan lain; '' bila tidak bisa disimpan. Nama salinan: waktu, jumlah catatan
+  // yang berbeda, dan cap isiannya. Salinan bercap sama adalah isian yang sama, jadi diganti.
+  // Isian tab lain (max tanpa batas) paling banyak satu per tab, karena tab itu menghapus salinannya yang lama (drop)
+  keep(payload, n, stamp, max = COPY_KEEP) {
+    const same = conflictKeys().find(k => k.endsWith('-' + stamp));
+    if (!same && conflictKeys().length >= max) return '';
+    const key = `${storeKey}-konflik-${Date.now()}-${n}-${stamp}`;
+    try { localStorage.setItem(key, payload); } catch { return ''; }
+    if (same && same !== key) localStorage.removeItem(same);
+    return key;
+  },
+  // Isian bercap ini sudah aman di tempat lain, jadi salinannya tidak diperlukan lagi
+  drop(stamp) { conflictKeys().filter(k => k.endsWith('-' + stamp)).forEach(k => localStorage.removeItem(k)); REMOTE.badge(); },
+  // Dipanggil sebelum penyimpanan perangkat ditimpa atau dihapus: isian belum terkirim milik tab lain disalin dulu.
+  // Bila tab itu masih hidup dan berhasil mengirim, ia menghapus salinannya sendiri (drop). false = belum aman ditimpa
+  // `sent`: cap versi server; catatan Versi 67 (tanpa dirty) yang bercap sama sudah terkirim
+  guard(sent) {
+    const m = readMeta();
+    if (company || !(cloudUser || offlineAccount) || m.dirty === false || m.updatedAt === REMOTE.mine) return true;
+    if (m.dirty === undefined && m.updatedAt === sent) return true;
+    const raw = localStorage.getItem(storeKey), safe = !raw || !!REMOTE.keep(raw, '', m.updatedAt, Infinity);
+    if (vault) REMOTE.sealCopies();
+    REMOTE.badge();
+    return safe;
+  },
+  // Menyimpan isi tab ini di perangkat. Bila gagal, catatan lama dikembalikan supaya cocok dengan isi lama yang masih ada
+  store(payload, updatedAt) {
+    const old = localStorage.getItem(metaKey());
+    try {
+      if (!REMOTE.guard()) return false;
+      writeMeta({updatedAt, base: syncBase, dirty: true, sent: REMOTE.sent});
+      localStorage.setItem(storeKey, payload);
+      REMOTE.mine = updatedAt;
+      return true;
+    } catch {
+      try { if (old) localStorage.setItem(metaKey(), old); else localStorage.removeItem(metaKey()); } catch { /* catatan lama masih utuh */ }
+      return false;
+    }
+  },
+  // Kata sandi terpasang: salinan yang masih polos ikut dienkripsi; false bila ada yang gagal
+  async sealCopies() {
+    const v = vault; let ok = true;
+    for (const k of conflictKeys()) {
+      try {
+        const raw = localStorage.getItem(k);
+        if (!raw || isEnvelope(JSON.parse(raw))) continue;
+        const sealed = JSON.stringify(await seal(v, raw));
+        if (localStorage.getItem(k) === raw) localStorage.setItem(k, sealed); // tidak menghidupkan salinan yang baru dihapus
+      } catch { ok = false; }
+    }
+    return ok;
+  },
+  // Bilah di atas semua menu selama ada salinan atau kiriman yang ditahan; tombolnya membuka Atur → Akun
+  badge() {
+    const n = cloudUser ? conflictKeys().length : 0, b = $('copyBadge');
+    b.hidden = !REMOTE.held && !REMOTE.loose && !n;
+    b.firstChild.textContent = REMOTE.loose ? 'Isian terakhir BELUM tersimpan di perangkat maupun di server. Jangan tutup aplikasi; unduh backup di Atur.' : REMOTE.held ? 'Isian BELUM tersimpan di server.' : `Ada ${n} salinan data dari konflik sinkron.`;
+  },
+  // Layar masuk: ada salinan milik akun mana pun di perangkat ini (tanpa menyebut akun atau isinya)
+  leftover() { try { return Object.keys(localStorage).some(k => k.startsWith(KEY + ':') && k.includes('-konflik-')); } catch { return false; } },
+  // Salinan tidak bisa disimpan: tidak ada yang ditimpa, pengguna yang memutuskan
+  hold() {
+    dirty = REMOTE.held = true;
+    setSync('BELUM tersimpan di server: data di server sudah diubah perangkat lain, dan isian perangkat ini tidak bisa disalin karena salinan atau penyimpanan penuh.');
+    toast('Isian BELUM tersimpan di server. Buka Atur → Akun.');
+    renderAll();
   },
 };
-async function applyRemote(meta, force = false) {
-  if (!force && REMOTE.stale(meta)) return;
-  const r = await REMOTE.pull(force);
-  if (!r) return;
-  localStorage.setItem(storeKey, r.payload); writeMeta(r.updatedAt); syncBase = r.updatedAt;
-  const d = await REMOTE.open(r.payload);
-  if (d === REMOTE.SKIP) return;
-  if (d === REMOTE.RELOAD) return location.reload();
-  try { state = sanitizeState(d); } catch { return; }
-  migrate();
-  document.querySelectorAll('dialog[open]').forEach(x => x.close());
-  renderAll(); setSync('Tersinkron dengan perangkat lain'); if (!force) toast('Data diperbarui dari perangkat lain');
+addEventListener('storage', e => {
+  if (!e.key?.includes('-konflik-')) return;
+  REMOTE.badge();
+  if (vault && e.newValue) REMOTE.sealCopies(); // tab lain yang belum memakai kata sandi membuat salinan polos
+});
+async function applyRemote(meta) {
+  if (!state) REMOTE.missed = meta; // layar masih terkunci: dimuat setelah dibuka
+  if (REMOTE.stale(meta)) return false;
+  const base = syncBase, f = await REMOTE.fetch();
+  if (syncBase !== base) return true; // selama membaca, isian tab ini sudah terkirim: bacaan ini lebih lama
+  if (!f || dirty) return false;
+  if (f.r.updatedAt === syncBase) { setSync('Tersinkron dengan server'); return true; }
+  if (!REMOTE.accept(f)) return false;
+  localMergePending = false; // versi server ini belum memuat gabungan data tanpa akun
+  setSync('Tersinkron dengan perangkat lain'); toast('Data diperbarui dari perangkat lain');
+  return true;
 }
 
 function persist() {
   if (company) return companyPersist();
+  if (!state) return saving; // layar terkunci saat pekerjaan ini berjalan: tidak ada yang boleh ditimpa
   const json = JSON.stringify(state), v = vault;
   saving = saving.then(async () => {
-    localStorage.setItem(storeKey, v ? JSON.stringify(await seal(v, json)) : json);
-    writeMeta(Date.now());
+    const payload = v ? JSON.stringify(await seal(v, json)) : json, old = REMOTE.out?.updatedAt;
+    // Cap selalu naik walau jam perangkat mundur, dan tidak pernah sama dengan cap tab atau perangkat lain
+    const updatedAt = Math.max(Date.now(), (+readMeta().updatedAt || 0) + 1, (+syncBase || 0) + 1) + Math.random();
+    const stored = REMOTE.store(payload, updatedAt);
+    REMOTE.out = {payload, updatedAt};
+    REMOTE.loose = !stored;
+    if (stored) REMOTE.drop(old); else REMOTE.badge();
+    if (!stored) toast('Gagal menyimpan di perangkat — segera lakukan backup!');
     if (cloudUser) { dirty = true; schedulePush(); }
   }).catch(() => toast('Gagal menyimpan di perangkat — segera lakukan backup!'));
   return saving;
 }
-function save() { persist(); renderAll(); }
+function save() { if (!state) return; persist(); renderAll(); }
 function toast(msg) {
   const t = $('toast'); t.textContent = msg; t.classList.add('show');
   clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), 3200);
@@ -921,6 +1069,7 @@ function askPassword({title, hint = '', confirm = false}) {
 function lockInfo() { try { return JSON.parse(localStorage.getItem(LOCK_KEY)) || {fails: 0, until: 0}; } catch { return {fails: 0, until: 0}; } }
 function setLockInfo(x) { try { localStorage.setItem(LOCK_KEY, JSON.stringify(x)); } catch { /* penyimpanan peramban tidak tersedia (mode privat/kuota penuh): lanjut tanpa menyimpan */ } }
 
+const COPY_OPEN = 'Ada salinan bentrok lama yang BELUM terenkripsi. Unduh lalu hapus di Atur → Akun.';
 function showLock(env) {
   document.body.className = 'locked';
   const msg = $('lockMsg'), btn = $('lockBtn');
@@ -944,6 +1093,7 @@ function showLock(env) {
       setLockInfo({fails: 0, until: 0});
       $('lockPw').value = '';
       start(data);
+      REMOTE.sealCopies().then(ok => ok || toast(COPY_OPEN));
     } catch {
       // Jeda bertambah dua kali lipat setelah 5 kali salah: 30 dtk, 1 mnt, 2 mnt, …
       const info = lockInfo(); info.fails++;
@@ -955,9 +1105,10 @@ function showLock(env) {
     }
   };
   $('btnLockReset').onclick = () => {
-    if (!confirm('Hapus SEMUA data keuangan di perangkat ini? Data hanya bisa kembali dari file backup.')) return;
+    const copies = conflictKeys();
+    if (!confirm(`Hapus SEMUA data keuangan di perangkat ini${cloudUser ? ' dan di server' : ''}${copies.length ? `, termasuk ${copies.length} salinan dari konflik sinkron` : ''}? Data hanya bisa kembali dari file backup.`)) return;
     if (prompt('Ketik HAPUS untuk konfirmasi') !== 'HAPUS') return;
-    localStorage.removeItem(storeKey); localStorage.removeItem(metaKey()); setLockInfo({fails: 0, until: 0});
+    [storeKey, metaKey(), ...copies].forEach(k => localStorage.removeItem(k)); setLockInfo({fails: 0, until: 0});
     // Di mode akun, salinan di server juga dihapus agar tidak terunduh lagi
     (cloudUser ? Cloud.wipe().catch(() => {}) : Promise.resolve()).then(() => location.reload());
   };
@@ -966,7 +1117,11 @@ function showLock(env) {
 async function lockNow() {
   if (!vault) return;
   await saving;
-  location.reload(); // muat ulang = semua data di memori ikut terhapus
+  if (!REMOTE.loose) return location.reload(); // muat ulang = semua data di memori ikut terhapus
+  // Isian terakhir hanya ada di memori: yang disisakan hanya bentuk terenkripsinya, dan itulah yang dibuka kembali
+  document.querySelectorAll('dialog[open]').forEach(x => x.close());
+  vault = state = memo = null; clearTimeout(idleTimer); $('printArea').replaceChildren();
+  showLock(JSON.parse(REMOTE.out.payload));
 }
 let idleTimer = null, hiddenAt = 0;
 function resetIdle() {
@@ -998,8 +1153,9 @@ function markActive(force) {
 }
 // Salinan dan penanda yang tertinggal di perangkat: ikut dihapus saat keluar agar perangkat bersama tidak menyimpan jejak akun
 const companyCopies = () => Object.keys(localStorage).filter(k => [':co:', ':co-of:', ':uname:'].some(p => k.startsWith(KEY + p)));
+// Salinan bentrok tidak ikut dihapus: pengguna belum tentu sudah melihatnya, dan isinya tidak ada di server
 function leaveDevice() {
-  [storeKey, metaKey(), LAST_UID_KEY, ACTIVE_KEY, ...conflictKeys(), ...companyCopies()].forEach(k => localStorage.removeItem(k));
+  [storeKey, metaKey(), LAST_UID_KEY, ACTIVE_KEY, ...companyCopies()].forEach(k => localStorage.removeItem(k));
   try { sessionStorage.setItem(IDLE_NOTE_KEY, '1'); } catch { /* penyimpanan peramban tidak tersedia (mode privat/kuota penuh): lanjut tanpa menyimpan */ }
   location.reload();
 }
@@ -1008,7 +1164,7 @@ async function idleLogout() {
   idleBusy = true;
   try {
     if (dirty) await pushNow();
-    if (dirty || !await Cloud.flush()) return; // dicoba lagi pada pemeriksaan berikutnya
+    if (dirty || !REMOTE.guard() || !await Cloud.flush()) return; // dicoba lagi pada pemeriksaan berikutnya
     await Cloud.signOut();
     leaveDevice();
   } catch { /* gagal (jaringan/server): dicoba lagi pada pemeriksaan diam berikutnya */ } finally { idleBusy = false; }
@@ -1016,10 +1172,15 @@ async function idleLogout() {
 // Offline tidak bisa keluar tanpa membuang isian yang belum terkirim, jadi layar dikunci; begitu online, akun dikeluarkan
 // setelah semua isian terkirim (lewat idleLogoutAtStart saat aplikasi dimuat ulang).
 function offlineLock() {
+  if (REMOTE.loose) $('offMsg').textContent = 'Isian terakhir BELUM tersimpan di perangkat ini. Jangan tutup aplikasi. Sambungkan internet; isian dikirim dulu, lalu Anda diminta masuk kembali.';
   document.body.classList.add('offline-locked');
   ['companyName', 'companyTagline'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = ''; });
 }
-addEventListener('online', () => { if (document.body.classList.contains('offline-locked')) location.reload(); });
+addEventListener('online', async () => {
+  if (!document.body.classList.contains('offline-locked')) return;
+  if (REMOTE.loose) await pushNow(); // bila gagal, idleTick mencoba lagi lalu mengeluarkan akun
+  if (!REMOTE.loose) location.reload();
+});
 function idleTick() {
   if (!cloudUser) return;
   const idle = Date.now() - lastActive();
@@ -1043,7 +1204,7 @@ async function idleLogoutAtStart(user) {
   storeKey = KEY + ':' + user.uid;
   try {
     const r = await Cloud.pull(), local = localStorage.getItem(storeKey);
-    if (local && (!r || readMeta().updatedAt > r.updatedAt)) return false; // ada perubahan belum terkirim: buka dulu agar tersimpan
+    if (r?.fromCache || DLG.accPlan(r, readMeta(), !!local).dirty) return false; // ada perubahan belum terkirim: buka dulu agar tersimpan
     if (!await Cloud.flush()) return false;
     await Cloud.signOut();
     leaveDevice();
@@ -1086,8 +1247,9 @@ $('btnSetPw').onclick = async () => {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   vault = {key: await deriveKey(pw, salt, PBKDF2_ITER), salt, iter: PBKDF2_ITER};
   log('ubah', 'keamanan', '', 'Kata sandi enkripsi dipasang/diganti');
-  await persist(); renderSecurity(); resetIdle();
-  toast('Kata sandi terpasang — data kini terenkripsi');
+  await persist(); const sealed = await REMOTE.sealCopies(); renderSecurity(); resetIdle();
+  if (REMOTE.mine !== REMOTE.out.updatedAt) return toast('Kata sandi terpasang, tetapi data di perangkat ini BELUM terenkripsi karena penyimpanan penuh. Kosongkan ruang, lalu pasang ulang.');
+  toast(sealed ? 'Kata sandi terpasang — data kini terenkripsi' : 'Kata sandi terpasang. ' + COPY_OPEN);
 };
 $('btnRemovePw').onclick = async () => {
   if (!vault || !await verifyCurrent()) return;
@@ -1429,13 +1591,12 @@ function backupNotice(note, btn) {
   if (state.tx.length && (!state.lastBackup || daysBetween(state.lastBackup, today()) > 7))
     note(state.lastBackup ? 'Backup terakhir ' + fmtDate(state.lastBackup) + '.' : 'Data belum pernah di-backup.', ' ', btn('backup', 'Backup sekarang'));
 }
-// Pengingat sinkron dan penyimpanan: data tanpa akun yang belum digabung, penyimpanan hampir penuh, salinan konflik
+// Pengingat sinkron dan penyimpanan: data tanpa akun yang belum digabung, penyimpanan hampir penuh
 function syncNotices(note, btn) {
   if (cloudUser && !localMergePending && !mergeBusy && localStorage.getItem(KEY))
     note('Ada data dari mode tanpa akun yang belum masuk ke akun ini. Data tetap aman di perangkat. ', btn('mergeLocal', 'Gabungkan sekarang'));
   const used = (localStorage.getItem(storeKey) || '').length;
   if (used > STORE_WARN) note(`Penyimpanan perangkat hampir penuh (${Math.round(used / 50000)}%). Unduh backup, lalu arsipkan data tahun lama agar penyimpanan tidak gagal. `, btn('backup', 'Backup sekarang'));
-  if (cloudUser && conflictKeys().length) note(`Ada ${conflictKeys().length} salinan data dari konflik sinkron. Periksa di Atur → Akun.`);
 }
 function renderDashboard() {
   const notices = [], note = (...kids) => notices.push(el('div', {class: 'notice'}, ...kids)), btn = (act, t) => el('button', {class: 'btn sm', 'data-act': act}, t);
@@ -2253,7 +2414,8 @@ function renderAccount() {
     el('div', {class: 'muted', style: 'font-size:12px;margin-bottom:10px'}, vault
       ? 'Data dienkripsi di perangkat sebelum dikirim, sehingga server pun tidak bisa membacanya.'
       : 'Tips: pasang kata sandi di kartu Keamanan agar data dienkripsi sebelum dikirim ke server.'),
-    conflicts.length ? el('div', {class: 'notice'}, 'Salinan dari konflik sinkron (data perangkat ini yang tidak terkirim): ', conflicts.flatMap((k, i) => [i ? ' ' : '', el('button', {class: 'btn sm', 'data-act': 'dlConflict', 'data-id': k.split('-konflik-')[1]}, new Date(+k.split('-konflik-')[1]).toLocaleString('id-ID'))]), ' ', el('button', {class: 'btn sm danger', 'data-act': 'clearConflicts'}, 'Hapus salinan')) : null,
+    REMOTE.held && el('div', {class: 'notice'}, 'Unduh backup atau salinan di bawah, hapus salinan lama, lalu tekan Sinkron sekarang. Atau ', el('button', {class: 'btn sm', 'data-act': 'useServer'}, 'Pakai data server')),
+    conflicts.length ? el('div', {class: 'notice'}, 'Salinan dari konflik sinkron (data perangkat ini yang tidak terkirim; bisa dibuka lewat Pulihkan): ', conflicts.flatMap((k, i) => [i ? ' ' : '', DLG.copyBtn(k.split('-konflik-')[1])]), ' ', el('button', {class: 'btn sm danger', 'data-act': 'clearConflicts'}, 'Hapus salinan')) : null,
     el('details', {class: 'team-adv', style: 'margin:6px 0 12px'},
       el('summary', {class: 'muted', style: 'cursor:pointer'}, 'Lanjutan: perusahaan bersama & anggota tim' + (company ? ' · aktif' : ' · tidak dipakai')),
       el('p', {class: 'muted', style: 'font-size:12px;margin:8px 0'}, 'PT GM Musara Jaya dijalankan satu pemilik, dibantu tim AI di komputer. Bagian ini hanya perlu dibuka bila suatu saat ada karyawan atau CEO yang ikut memakai aplikasi dengan akunnya sendiri.'),
@@ -2487,16 +2649,36 @@ const ACTIONS = {
   goLogin: () => { localStorage.removeItem(MODE_KEY); location.reload(); },
   mergeLocal: () => mergeLocalData(),
   goLock: () => { goView('pengaturan'); $('lockDate').focus(); $('lockDate').scrollIntoView({block: 'center'}); },
-  syncNow: async () => { if (!cloudUser) return; if (company) return companyPersist(); dirty = true; await pushNow(); },
+  syncNow: async () => {
+    if (!cloudUser) return;
+    if (company) return companyPersist();
+    await saving;
+    if (dirty) return pushNow();
+    if (!await applyRemote({}) && !dirty) setSync('Belum bisa memeriksa server. Coba lagi saat online.');
+  },
+  // Bentrok yang salinannya tidak bisa disimpan: isian perangkat dilepas hanya atas pilihan pengguna
+  useServer: async () => {
+    if (!confirm('Pakai data dari server dan BUANG isian perangkat ini yang belum terkirim? Unduh backup dulu bila isian itu masih diperlukan.')) return;
+    const f = await REMOTE.fetch();
+    if (!f || !REMOTE.accept(f)) return toast('Data server belum bisa dimuat. Isian perangkat ini tetap ada.');
+    localMergePending = false; // data tanpa akun yang belum masuk tetap di perangkat dan bisa digabung lagi
+    setSync('Tersinkron dengan server'); renderAll();
+  },
+  goAccount: () => { goView('pengaturan'); $('accountBox').scrollIntoView({block: 'center'}); },
   dlConflict: ts => { const raw = localStorage.getItem(`${storeKey}-konflik-${ts}`); if (raw) download(raw, `salinan-konflik-${ts}.json`, 'application/json'); },
-  clearConflicts: () => { if (confirm('Hapus semua salinan konflik di perangkat ini?')) { conflictKeys().forEach(k => localStorage.removeItem(k)); renderAll(); } },
+  clearConflicts: () => { if (confirm('Hapus semua salinan konflik di perangkat ini?')) { conflictKeys().forEach(k => localStorage.removeItem(k)); renderAll(); return pushNow(); } },
   logout: async () => {
     if (!confirm('Keluar dari akun? Salinan data di perangkat ini dihapus; data tetap aman di server dan muncul lagi saat Anda masuk.')) return;
     if (dirty) await pushNow();
-    const unsent = dirty || (company && !await Cloud.flush());
+    const own = KEY + ':' + cloudUser.uid, ownUnsent = localStorage.getItem(own) && JSON.parse(localStorage.getItem(own + '-meta'))?.dirty !== false;
+    const unsent = dirty || !REMOTE.guard() || (company && (ownUnsent || !await Cloud.flush()));
     if (unsent && !confirm('Ada perubahan yang BELUM tersimpan ke server (offline?). Tetap keluar dan buang perubahan itu?')) return;
+    // Di mode perusahaan, data pribadi akun ini masih ada di perangkat dan ikut dihapus
+    const mine = Object.keys(localStorage).filter(k => k === own || k === own + '-meta' || k.startsWith(own + '-konflik-'));
+    const copies = mine.filter(k => k.includes('-konflik-')).length;
+    if (copies && !confirm(`Ada ${copies} salinan dari konflik sinkron yang hanya ada di perangkat ini. Keluar akan menghapusnya. Unduh dulu di Atur → Akun bila masih diperlukan. Tetap keluar?`)) return;
     await Cloud.signOut().catch(() => {});
-    [storeKey, metaKey(), LAST_UID_KEY, ACTIVE_KEY, ...conflictKeys(), ...companyCopies()].forEach(k => localStorage.removeItem(k));
+    [storeKey, metaKey(), LAST_UID_KEY, ACTIVE_KEY, ...mine, ...companyCopies()].forEach(k => localStorage.removeItem(k));
     location.reload();
   },
   // Hak penghapusan data pribadi (UU 27/2022 tentang Pelindungan Data Pribadi)
@@ -4721,7 +4903,7 @@ function bizReport(type, from, to, period) {
 
 const VIEWS = {dashboard: renderDashboard, transaksi: renderTx, jualbeli: renderTrade, erp: () => renderErp(), hutang: renderDebts, karyawan: renderHr, laporan: renderReport, pengaturan: renderSettings, unggah: () => renderUnggah(), panduan: () => renderPanduan()};
 function renderView(v) { VIEWS[v]?.(); }
-function renderAll() { memo = null; renderHeader(); renderView(currentView); }
+function renderAll() { memo = null; renderHeader(); REMOTE.badge(); renderView(currentView); }
 
 /* ---------- Mulai ---------- */
 function start(data) {
@@ -4743,7 +4925,8 @@ function start(data) {
   initReportDates(); restoreView(); applyRole(); renderAll(); renderInstall(); armAutoLock();
   if (company) { companyPersist(); setSync('Tersinkron dengan server perusahaan'); }
   else if (cloudUser) {
-    if (dirty) schedulePush(); else setSync('Tersinkron dengan server');
+    if (dirty) schedulePush(); else if (cloudReachable) setSync('Tersinkron dengan server');
+    if (REMOTE.missed) applyRemote(REMOTE.missed);
     mergeLocalData();
   }
 }
@@ -4780,6 +4963,7 @@ let authMode = 'login', authBusy = false;
 function showAuth(msg = '') {
   document.body.className = 'auth';
   $('authMsg').textContent = msg;
+  $('authCopy').hidden = !REMOTE.leftover();
   const setMode = m => {
     authMode = m;
     document.querySelectorAll('#authTabs button').forEach(b => b.classList.toggle('on', b.dataset.mode === m));
@@ -4849,17 +5033,40 @@ Object.assign(DLG, {
     try { localStorage.setItem(unameKey, username); } catch { /* penyimpanan peramban tidak tersedia (mode privat/kuota penuh): lanjut tanpa menyimpan */ }
     return username;
   },
-  // Data akun dari server bila lebih baru; mengembalikan apakah server terjangkau
+  // Tombol unduh satu salinan bentrok; id = waktu, diikuti jumlah catatan yang berbeda (salinan sebelum Versi 68 tanpa jumlah)
+  copyBtn(id) {
+    const [ts, n] = id.split('-');
+    return el('button', {class: 'btn sm', 'data-act': 'dlConflict', 'data-id': id}, new Date(+ts).toLocaleString('id-ID') + (n ? ` · ${n} catatan` : ''));
+  },
+  // Keputusan saat akun dibuka: ambil versi server (take), versi dasar (base), dan apakah ada isian yang harus dikirim (dirty).
+  // Bentrok tidak diputuskan di sini: base yang berbeda dari server membuat pengiriman ditolak, lalu resolveConflict menyalinnya
+  accPlan(remote, meta, hasLocal) {
+    if (!remote) return {take: false, base: null, dirty: hasLocal};
+    if (!hasLocal) return {take: true, dirty: false};
+    if (meta.updatedAt === remote.updatedAt && (remote.deviceId === deviceId || !meta.dirty)) return {take: false, base: remote.updatedAt, dirty: false};
+    if (meta.dirty === false) return {take: true, dirty: false};
+    return {take: false, base: DLG.accOwn(remote, meta) ? remote.updatedAt : meta.base, dirty: true};
+  },
+  // Tulisan terakhir di server berasal dari perangkat ini. Tanpa catatan versi (naik dari Versi 67) cukup penulisnya
+  accOwn: (remote, meta) => remote.deviceId === deviceId && (meta.base === undefined || (meta.sent || []).includes(remote.updatedAt)),
+  // Data akun saat dibuka; mengembalikan apakah server terjangkau
   async accPull() {
     let remote = null, reachable = true;
-    try { remote = await Cloud.pull(); } catch { reachable = false; }
-    syncBase = remote ? remote.updatedAt : null;
-    const localRaw = localStorage.getItem(storeKey), lm = readMeta();
-    if (remote && (!localRaw || remote.updatedAt > lm.updatedAt)) {
-      localStorage.setItem(storeKey, remote.payload); writeMeta(remote.updatedAt);
+    // Isi server yang tidak utuh (terbaca saat perangkat lain sedang menulis) atau hanya dari cache = server belum terjangkau
+    try { remote = await Cloud.pull(); if (remote) JSON.parse(remote.payload); reachable = !remote?.fromCache; } catch { reachable = false; }
+    const local = localStorage.getItem(storeKey), meta = readMeta();
+    REMOTE.recall();
+    dirty = !!local && meta.dirty !== false;
+    if (reachable) {
+      const plan = DLG.accPlan(remote, meta, !!local);
+      if (plan.take) {
+        localStorage.setItem(storeKey, remote.payload);
+        writeMeta({updatedAt: remote.updatedAt, base: remote.updatedAt, dirty: false});
+        REMOTE.recall();
+      } else { syncBase = plan.base; if (!plan.dirty && local) writeMeta({updatedAt: meta.updatedAt, base: plan.base, dirty: false}); }
+      dirty = plan.dirty;
     }
     cloudReachable = reachable; // data tanpa akun digabung di start(), setelah data akun terbuka
-    dirty = !!localStorage.getItem(storeKey) && (!remote || readMeta().updatedAt > remote.updatedAt);
     return reachable;
   },
 });
@@ -4889,7 +5096,7 @@ function registerUpdates() {
   const hadWorker = !!navigator.serviceWorker.controller;
   let done = false;
   const reloadWhenIdle = () => {
-    if (document.querySelector('dialog[open]')) return setTimeout(reloadWhenIdle, 2000);
+    if (REMOTE.loose || document.querySelector('dialog[open]')) return setTimeout(reloadWhenIdle, 2000);
     if (!done) { done = true; location.reload(); }
   };
   navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadWorker) reloadWhenIdle(); });
@@ -4924,7 +5131,7 @@ function openOffline() {
   const last = localStorage.getItem(LAST_UID_KEY);
   // Akun perusahaan butuh program Firebase yang tersimpan; tanpa itu jangan membuka data pribadi seolah data perusahaan
   if (last && localStorage.getItem(KEY + ':co-of:' + last)) return showAuth('Tidak bisa terhubung ke server. Buka aplikasi sekali saat online agar mode offline untuk data perusahaan siap dipakai.');
-  if (last && localStorage.getItem(KEY + ':' + last)) { offlineAccount = true; return openStore(KEY + ':' + last); }
+  if (last && localStorage.getItem(KEY + ':' + last)) { offlineAccount = true; storeKey = KEY + ':' + last; REMOTE.recall(); return openStore(storeKey); }
   return showAuth(OFFLINE_MSG);
 }
 const OFFLINE_MSG = 'Tidak bisa terhubung ke server. Periksa internet, atau pakai tanpa akun.';
