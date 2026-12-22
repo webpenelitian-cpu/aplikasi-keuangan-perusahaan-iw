@@ -283,12 +283,27 @@ function sanitizeTax(h) {
   return r;
 }
 const cleanLine = l => ({itemId: cleanId(l?.itemId), qty: cleanQty(l?.qty), price: Math.abs(cleanNum(l?.price)), ...(cleanStr(l?.note, 300).trim() ? {note: cleanStr(l.note, 300).trim()} : {})});
+// Isian SPJ perjalanan dinas (menempel pada invoice penjualan): hanya bidang yang terisi yang disimpan
+const spjExtra = v => {
+  const o = obj(v), r = {};
+  for (const [k, max] of [['no', 20], ['date', 10], ['to', 160], ['addr', 300], ['person', 120], ['nip', 40], ['dest', 160], ['go', 10], ['back', 10], ['basis', 200], ['place', 60], ['forText', 400], ['flight', 200], ['pax', 80], ['names', 4000], ['code', 60], ['tickets', 4000], ['party', 160]]) {
+    const v = cleanStr(o?.[k], max).trim();
+    if (v) r[k] = v;
+  }
+  if (o?.sign === true) r.sign = true;
+  if (Number.isInteger(o?.n) && o.n > 0) r.n = o.n; // banyaknya invoice dalam SPJ ini
+  if (Array.isArray(o?.old) && o.old.length) r.old = o.old.map(x => cleanStr(x, 20)).filter(Boolean).slice(-20);
+  if (Array.isArray(o?.att)) r.att = o.att.map(x => cleanStr(x, 30)).filter(Boolean).slice(0, 10);
+  return Object.keys(r).length ? r : null;
+};
 // Isian invoice opsional pada penjualan: hanya disimpan bila diisi, agar catatan lama tetap identik
 const invExtra = o => {
   const r = {}, s = cleanStr(o?.subject, 200).trim(), q = cleanStr(o?.qrText, 600).trim();
   if (s) r.subject = s;
   if (q) r.qrText = q;
   if (o?.sign === true) r.sign = true;
+  const spj = spjExtra(o?.spj);
+  if (spj) r.spj = spj;
   return r;
 };
 function cleanPayLine(l) {
@@ -3455,7 +3470,7 @@ Object.assign(DLG, {
   // Pelunasan yang terhubung ke invoice: pembayaran piutangnya (kredit) atau transaksi kas penjualannya (tunai)
   invPays(t) {
     const debt = tradeDebt(t), list = debt ? debtTx(debt) : state.tx.filter(x => x.tradeId === t.id);
-    return list.slice().sort((x, y) => cmpText(x.date, y.date)).map(x => ({date: x.date, how: accName(x.accountId), ref: x.ref, amt: x.amount}));
+    return list.slice().sort((x, y) => cmpText(x.date, y.date)).map(x => ({date: x.date, how: accName(x.accountId), ref: x.ref, amt: x.amount, acc: x.accountId}));
   },
   inv2Head(t, st) {
     const c = state.company;
@@ -3559,6 +3574,238 @@ function printInvoice(t) {
   document.body.classList.add('print-voucher');
   DLG.invPrint(t, qr);
 }
+
+/* SPJ Biaya Perjalanan Dinas + Kuitansi (P-0326): satu atau beberapa invoice penjualan milik satu pelanggan.
+   Isian tambahan menempel pada invoicenya (t.spj). Kuitansi dan pernyataan "diterima lunas" hanya bila semuanya lunas. */
+Object.assign(DLG, {
+  SPJ_HEAD: {to: 'spjTo', addr: 'spjAddr', person: 'spjPerson', nip: 'spjNip', dest: 'spjDest', go: 'spjGo', back: 'spjBack', basis: 'spjBasis', place: 'spjPlace', forText: 'spjFor', date: 'spjDate'},
+  SPJ_ITEM: [['flight', 'Maskapai, nomor, rute, tanggal', 200], ['pax', 'Jumlah penumpang (mis. 2 dewasa)', 80], ['names', 'Nama penumpang (satu per baris)', 4000], ['code', 'Kode booking', 60], ['tickets', 'No. e-tiket lengkap, berurutan (satu per baris)', 4000]],
+  SPJ_ATT: ['Invoice', 'Kuitansi', 'E-tiket', 'Bukti transfer', 'Boarding pass', 'Folio hotel', 'Surat tugas'],
+  SPJ_TITIK: '....................', // nomor diisi tangan bila tidak bisa disimpan
+  spjSales: party => state.trades.filter(t => t.kind === 'sale' && t.party === party).sort((x, y) => cmpText(x.date, y.date) || cmpText(x.ref, y.ref)),
+  spjPicked() {
+    const ids = [...$('spjList').querySelectorAll('input:checked')].map(x => x.dataset.id);
+    return DLG.spjSales($('spjCust').value).filter(t => ids.includes(t.id));
+  },
+  spjOpen() {
+    const parties = [...new Set(state.trades.filter(t => t.kind === 'sale' && t.party).map(t => t.party))].sort(cmpText);
+    if (!parties.length) return toast('Belum ada penjualan dengan nama pelanggan.');
+    $('spjCust').replaceChildren(...parties.map(p => el('option', {value: p}, p)));
+    DLG.spjListFill();
+    $('spjDialog').showModal();
+  },
+  spjListFill() {
+    $('spjCust').dataset.dipilih = $('spjCust').value;
+    $('spjList').replaceChildren(...DLG.spjSales($('spjCust').value).map(t => el('label', {class: 'check wide'},
+      el('input', {type: 'checkbox', 'data-id': t.id}), `${t.ref} · ${fmtDate(t.date)} · ${rp(DLG.invNums(t).due)}`)));
+    DLG.spjFieldsFill(true);
+  },
+  // Isian tersimpan hanya berlaku selama pelanggan invoicenya belum diganti
+  spjOf: t => (t.spj?.party || '') === (t.party || '').trim() ? t.spj : null,
+  // Isi otomatis hanya mengganti nilai yang belum diubah pengguna (baru = mulai dari awal)
+  spjAuto(node, v, baru) {
+    if (baru || node.value === (node.dataset.auto ?? '')) node.value = v;
+    node.dataset.auto = v;
+  },
+  spjLunas: list => list.every(t => { const d = tradeDebt(t); return !d || remainOf(d) <= 0; }),
+  // Tanggal SPJ paling awal: invoice dan retur terakhir (nilainya sudah dipotong retur) dan, bila lunas, pembayaran terakhir (kuitansi tidak mendahului uangnya)
+  spjMinTgl(list) {
+    const bayar = DLG.spjLunas(list) ? list.flatMap(DLG.invPays) : [];
+    return [...list, ...list.flatMap(retOf), ...bayar].reduce((m, x) => x.date > m ? x.date : m, '');
+  },
+  // Bukti transfer hanya ada bila semua pembayaran invoice terpilih lewat akun yang namanya jelas rekening (bank, giro)
+  spjTransfer: list => list.every(t => {
+    const bayar = DLG.invPays(t);
+    return bayar.length && bayar.every(b => { const a = state.accounts.find(x => x.id === b.acc); return a && /bank|giro|rekening/i.test(a.name); });
+  }),
+  // Isian diambil dari invoice terpilih yang pernah dicetak; yang belum pernah diisi memakai nama pelanggan / perihal invoice
+  spjFieldsFill(baru) {
+    const list = DLG.spjPicked(), isian = list.map(DLG.spjOf), saved = isian.find(x => x?.no) || isian.find(Boolean) || {};
+    const auto = {...saved, date: [saved.date || today(), DLG.spjMinTgl(list)].sort().pop(), person: list.length && !isian.some(Boolean) ? $('spjCust').value : saved.person};
+    for (const [k, id] of Object.entries(DLG.SPJ_HEAD)) DLG.spjAuto($(id), auto[k] || '', baru);
+    DLG.spjAttFill(saved, baru);
+    if (baru) DLG.spjKotak.clear();
+    for (const t of list) if (!DLG.spjKotak.has(t.id)) DLG.spjKotak.set(t.id, DLG.spjDetail(t));
+    $('spjDetails').replaceChildren(...list.map(t => DLG.spjKotak.get(t.id)));
+  },
+  spjKotak: new Map(), // isian per invoice, tetap ada selama dialog terbuka walau centangnya dilepas
+  spjAttFill(saved, baru) {
+    const sign = $('spjSign'), atts = $('spjAtt'), att = saved.att || DLG.SPJ_ATT.slice(0, 4);
+    if (baru || sign.checked === (sign.dataset.auto === 'true')) sign.checked = saved.sign === true;
+    sign.dataset.auto = saved.sign === true;
+    if (baru || DLG.spjAtts().join() === atts.dataset.auto) atts.replaceChildren(...DLG.SPJ_ATT.map(a => el('label', {class: 'check'}, el('input', {type: 'checkbox', value: a, checked: att.includes(a)}), a)));
+    atts.dataset.auto = DLG.SPJ_ATT.filter(a => att.includes(a)).join();
+  },
+  spjDiketik() {
+    const isian = [...Object.values(DLG.SPJ_HEAD).map($), ...[...DLG.spjKotak.values()].flatMap(k => [...k.querySelectorAll('[data-k]')])];
+    return isian.some(x => x.value !== x.dataset.auto) || String($('spjSign').checked) !== $('spjSign').dataset.auto || DLG.spjAtts().join() !== $('spjAtt').dataset.auto;
+  },
+  spjGanti() {
+    const cust = $('spjCust');
+    if (DLG.spjDiketik() && !confirm('Ganti pelanggan? Isian SPJ yang sudah diketik akan dikosongkan.')) cust.value = cust.dataset.dipilih;
+    else DLG.spjListFill();
+  },
+  spjAtts: () => [...$('spjAtt').querySelectorAll('input:checked')].map(x => x.value),
+  spjBox: id => $('spjDetails').querySelector(`[data-id="${id}"]`),
+  spjDetail(t) {
+    const x = DLG.spjOf(t);
+    return el('fieldset', {'data-id': t.id}, el('legend', null, t.ref), DLG.SPJ_ITEM.map(([k, label, max]) => {
+      const isi = el(max > 200 ? 'textarea' : 'input', {'data-k': k, maxlength: max, rows: max > 200 ? 3 : null});
+      isi.value = (x ? x[k] : k === 'flight' && t.subject) || '';
+      isi.dataset.auto = isi.value;
+      return el('label', {class: 'f'}, label, isi);
+    }));
+  },
+  // Isian hanya disimpan pada periode terbuka dan, untuk peran terbatas, pada invoice buatannya sendiri
+  spjBisaSimpan: t => !isLocked(t.date) && !DLG.milikOrangLain('trades/' + t.id),
+  // Semua nomor yang pernah dipakai, juga milik invoice yang sudah dihapus (dari catatan perubahan)
+  spjNomor: () => [...state.trades.flatMap(t => t.spj ? [t.spj.no, ...(t.spj.old || [])] : []), ...state.audit.flatMap(a => (a.info || '').match(/SPJ-\d{4}-\d{3,}/g) || [])],
+  // Nomor SPJ tetap untuk kumpulan invoice yang sama; kumpulan lain mendapat nomor baru. Kosong bila nomor baru tidak bisa disimpan
+  spjNo(list, date) {
+    const no = DLG.spjOf(list[0])?.no;
+    if (no && list.every(t => DLG.spjOf(t)?.no === no && t.spj.n === list.length)) return no;
+    return list.every(DLG.spjBisaSimpan) ? nextCode('SPJ', date, DLG.spjNomor()) : '';
+  },
+  spjRead(list) {
+    const head = {};
+    for (const [k, id] of Object.entries(DLG.SPJ_HEAD)) head[k] = $(id).value;
+    head.date = head.date || today();
+    head.no = DLG.spjNo(list, head.date);
+    head.sign = $('spjSign').checked;
+    head.att = DLG.spjAtts();
+    head.n = list.length;
+    return list.map(t => {
+      const old = t.spj?.no && t.spj.no !== head.no ? [...(t.spj.old || []), t.spj.no] : t.spj?.old;
+      return {t, x: spjExtra({...head, party: t.party, old, ...Object.fromEntries(DLG.SPJ_ITEM.map(([k]) => [k, DLG.spjBox(t.id).querySelector(`[data-k="${k}"]`).value]))})};
+    });
+  },
+  // Isian yang tidak boleh dicetak: terpotong, tanggal mendahului invoice/pembayaran, jumlah nama tidak cocok, atau tidak ada nilainya. Mengembalikan pesan, kosong bila baik
+  spjCek(rows) {
+    const panjang = [...$('spjForm').querySelectorAll('[maxlength]')].find(x => x.value.length > x.maxLength);
+    if (panjang) return `Isian terlalu panjang (maksimal ${panjang.maxLength} karakter): ${panjang.closest('label').firstChild.textContent}.`;
+    const min = DLG.spjMinTgl(rows.map(r => r.t));
+    if (rows[0].x.date < min) return `Tanggal SPJ paling awal ${fmtDate(min)} (tanggal invoice, retur, atau pembayaran terakhir).`;
+    if (rows[0].x.back && !rows[0].x.go) return 'Tanggal berangkat belum diisi.';
+    if (rows[0].x.go && rows[0].x.back < rows[0].x.go) return 'Tanggal kembali lebih awal dari tanggal berangkat.';
+    return rows.map(DLG.spjCekIsi).find(Boolean) || '';
+  },
+  // Jumlah penumpang; rincian dalam kurung yang jumlahnya sama tidak dihitung dua kali: "3 orang (2 dewasa, 1 anak)" = 3
+  spjPax(s) {
+    const jumlah = x => (x.match(/\d+/g) || []).reduce((n, v) => n + Number(v), 0), semua = jumlah(s), luar = jumlah(s.replace(/\([^)]*\)/g, ' '));
+    return luar * 2 === semua ? luar : semua;
+  },
+  spjCekIsi({t, x}) {
+    if (DLG.invNums(t).due <= 0) return `${t.ref} sudah diretur penuh (nilai Rp 0); lepaskan centangnya.`;
+    const nama = DLG.spjNames(x.names || '').length, pax = DLG.spjPax(x.pax || '');
+    return nama && nama !== pax ? `${t.ref}: ada ${nama} nama, jumlah penumpang tertulis "${x.pax || 'kosong'}". Samakan dulu (mis. 2 dewasa, 1 anak = 3 nama).` : '';
+  },
+  // Bila satu saja tidak bisa disimpan, tidak ada yang disimpan: nomor SPJ harus tercatat di semua invoicenya
+  spjStore(rows) {
+    let changed = 0;
+    if (!rows.every(r => DLG.spjBisaSimpan(r.t))) return;
+    for (const {t, x} of rows) {
+      if (JSON.stringify(t.spj) === JSON.stringify(x)) continue;
+      t.spj = x;
+      log('ubah', 'jual beli', t.id, `isian SPJ ${x.no} untuk ${t.ref}`);
+      changed++;
+    }
+    if (changed) save();
+  },
+  // Nama dipisah per baris (koma bisa bagian dari gelar)
+  spjNames: (s, pisah = /[;\n]+/) => s.split(pisah).map(x => x.trim()).filter(Boolean),
+  // Rentang "s.d." hanya untuk nomor yang benar-benar berurutan; selain itu semua nomor dicetak
+  spjTickets(s) {
+    const n = DLG.spjNames(s, /[,;\n]+/), urut = n.every((x, i) => /^\d{10}/.test(x) && (!i || BigInt(x.match(/^\d+/)[0]) - BigInt(n[i - 1].match(/^\d+/)?.[0] || 0) === 1n));
+    return n.length > 2 && urut ? [n[0] + ' s.d.', n[n.length - 1]] : n;
+  },
+  // No. invoice berawalan sama disingkat: INV-UJI-006, 007
+  spjRefs(rows) {
+    const r = rows.map(x => x.t.ref).sort(cmpText), pre = r[0].slice(0, r[0].lastIndexOf('-') + 1);
+    return pre && r.every(x => x.startsWith(pre) && x.length > pre.length) ? r.map((x, i) => i ? x.slice(pre.length) : x).join(', ') : r.join(', ');
+  },
+  spjLines: lines => lines.map((x, i) => [i ? el('br') : null, x]),
+  spjKop(title, meta) {
+    const c = state.company, legal = [c.nib ? 'NIB ' + c.nib : '', c.npwp ? 'NPWP ' + c.npwp : ''].filter(Boolean).join(' · ');
+    return el('div', {class: 'spj-kop'},
+      el('div', {class: 'spj-co'}, logoEl(56), el('div', null, el('b', null, c.name || 'Nama Perusahaan'), DLG.inv2Contact(c), legal ? el('div', {class: 'inv2-small'}, legal) : null)),
+      el('div', {class: 'spj-judul'}, el('h1', null, title), el('table', null, el('tbody', null, meta.map(([k, v]) => el('tr', null, el('td', null, k), el('td', null, v)))))));
+  },
+  spjField: (k, v) => el('tr', null, el('td', null, k), el('td', null, v || '')),
+  spjIdentity(h) {
+    const f = DLG.spjField, tbl = (...rows) => el('table', {class: 'spj-isian'}, el('tbody', null, rows));
+    const range = [h.go, h.back].filter(Boolean).map(fmtDate).join(' – ');
+    return [el('div', {class: 'spj-dua'}, tbl(f('Kepada (instansi)', h.to), f('Alamat', h.addr)), tbl(f('Pelaksana', h.person), f('NIP/NIK', h.nip))),
+      tbl(f('Tujuan perjalanan dinas', h.dest), f('Tanggal berangkat – kembali', range), f('Dasar (Surat Tugas/SPT No. & tgl)', h.basis))];
+  },
+  // Semua pos invoice beserta rinciannya selalu tampil; isian maskapai hanya menambah
+  spjPos: t => t.lines.flatMap(p => [DLG.inv2Item(p), p.note]),
+  spjRow({t, x}, i) {
+    const names = DLG.spjNames(x.names || ''), pos = DLG.spjPos(t);
+    return el('tr', {class: 'spj-item'}, el('td', null, i + 1),
+      el('td', null, [x.flight, ...pos].filter(Boolean).map(u => el('div', null, u)), el('div', null, x.pax ? x.pax + ' ' : null, el('span', {class: 'inv2-small'}, (x.pax ? '· ' : '') + t.ref)),
+        names.length ? el('div', {class: 'inv2-small'}, names.map((n, j) => [j ? ' · ' : null, el('span', {class: 'spj-nw'}, n)])) : null),
+      el('td', null, x.code ? el('b', {class: 'spj-kode'}, x.code) : null, el('div', {class: 'inv2-small'}, DLG.spjLines(DLG.spjTickets(x.tickets || '')))),
+      el('td', {class: 'rp'}, NUM_ID.format(DLG.invNums(t).due)));
+  },
+  spjTtd(h) {
+    const c = state.company, ttd = h.sign && LOGO_RE.test(c.signImg || ''), cap = h.sign && LOGO_RE.test(c.stampImg || '');
+    const name = c.name || 'Nama Perusahaan';
+    return el('div', {class: 'spj-ttd'},
+      el('div', null, el('div', null, 'Diterima oleh,', el('br'), 'Pelanggan'), el('div', {class: 'inv2-sigbox'}), el('b', null, '(..............................)'), el('div', {class: 'inv2-small'}, 'Nama jelas & tanggal')),
+      el('div', null, el('div', null, 'Hormat kami,', el('br'), name),
+        el('div', {class: 'inv2-sigbox'}, cap ? el('img', {class: 'inv2-stempel', src: c.stampImg, alt: 'Stempel'}) : null, ttd ? el('img', {class: 'inv2-ttd', src: c.signImg, alt: 'Tanda tangan'}) : null),
+        el('b', {class: 'spj-nama'}, c.checkedName || '(..............................)'), el('div', {class: 'inv2-small'}, c.checkedTitle)));
+  },
+  spjPage(rows, h, total, lunas) {
+    const c = state.company, name = c.name || 'Nama Perusahaan', status = el('b', {class: lunas ? 'spj-lunas' : 'spj-belum'}, lunas ? 'LUNAS' : 'BELUM LUNAS'), ada = a => (h.att || []).includes(a) && (lunas || a !== 'Kuitansi') && (a !== 'Bukti transfer' || DLG.spjTransfer(rows.map(r => r.t)));
+    return el('div', {class: 'spj-hal'},
+      DLG.spjKop('SPJ', [['No.', el('b', null, h.no || DLG.SPJ_TITIK)], ['Tanggal', fmtDate(h.date)], ['No. Invoice', DLG.spjRefs(rows)], ['Status', status]]),
+      el('div', {class: 'spj-jdl'}, 'SURAT PERTANGGUNGJAWABAN BIAYA PERJALANAN DINAS'),
+      DLG.spjIdentity(h),
+      el('table', {class: 'spj-rinci'}, el('thead', null, el('tr', null, el('th', null, 'No.'), el('th', null, 'Uraian'), el('th', null, 'Kode booking / No. e-tiket'), el('th', {class: 'rp'}, 'Harga (Rp)'))),
+        el('tbody', null, rows.map(DLG.spjRow))),
+      el('div', {class: 'spj-jumlah'}, el('div', null, el('div', {class: 'spj-lbl'}, 'Terbilang'), el('i', null, terbilang(total))),
+        el('div', {class: 'spj-total'}, el('b', null, 'Total'), el('b', null, rp(total)), el('span', null, 'Status'), status.cloneNode(true))),
+      el('div', {class: 'spj-cat'}, el('div', null, el('b', null, 'Catatan: '), `satu baris untuk satu invoice; jumlah per baris sama dengan total invoice${rows.some(r => DLG.invNums(r.t).retAmt > 0) ? ' setelah retur' : ''}${lunas && ada('Bukti transfer') ? ' dan bukti transfer terlampir' : ''}.${ada('E-tiket') ? ' E-tiket terlampir sesuai pemesanan.' : ''}`),
+        el('div', null, el('b', null, 'Pernyataan: '), lunas ? `${name} menyatakan bahwa harga pada surat ini adalah jumlah yang sebenarnya dibayarkan sesuai invoice di atas, dan telah diterima lunas.` : `${name} menyatakan bahwa harga pada surat ini sesuai invoice di atas dan belum lunas.`)),
+      el('div', {class: 'spj-lampiran'}, el('span', {class: 'spj-lbl'}, 'Lampiran'), DLG.SPJ_ATT.map(a => el('span', {class: 'spj-nw'}, ada(a) ? '☑ ' : '☐ ', a))),
+      DLG.spjTtd(h),
+      c.tagline ? el('div', {class: 'spj-kaki'}, c.tagline) : null);
+  },
+  spjKwt(rows, h, total) {
+    const c = state.company, f = DLG.spjField, refs = rows.map(r => r.t.ref).join(', '), no = h.no ? h.no.replace('SPJ', 'KWT') : DLG.SPJ_TITIK;
+    const flights = rows.map(r => r.x.flight).filter(Boolean).join('; ');
+    return el('div', {class: 'spj-hal spj-kwt'},
+      DLG.spjKop('KUITANSI', [['No.', el('b', null, no)], ['Tanggal', fmtDate(h.date)], ['Ref. SPJ', h.no || DLG.SPJ_TITIK], ['Ref. Invoice', DLG.spjRefs(rows)]]),
+      el('table', {class: 'spj-isian'}, el('tbody', null, f('Telah terima dari', h.to || rows[0].t.party), f('Uang sejumlah', el('b', null, rp(total))),
+        f('Terbilang', el('i', null, terbilang(total))), f('Untuk pembayaran', h.forText || `Biaya perjalanan dinas${flights ? ': ' + flights : ''} (${refs})`))),
+      el('div', {class: 'spj-kanan'}, el('div', null, [h.place, fmtDate(h.date)].filter(Boolean).join(', ')), el('div', null, c.name || 'Nama Perusahaan'),
+        el('div', {class: 'spj-meterai'}, el('div', {class: 'inv-stamp'}, 'Meterai Rp10.000')),
+        el('b', {class: 'spj-nama'}, c.checkedName || '(..............................)'), el('div', {class: 'inv2-small'}, c.checkedTitle)));
+  },
+  spjPrint() {
+    const list = DLG.spjPicked();
+    if (!list.length) return toast('Pilih minimal satu invoice.');
+    const rows = DLG.spjRead(list), h = rows[0].x, total = rows.reduce((s, r) => s + DLG.invNums(r.t).due, 0), c = state.company, pesan = [], salah = DLG.spjCek(rows);
+    if (salah) return toast(salah);
+    const lunas = DLG.spjLunas(list);
+    DLG.spjStore(rows);
+    $('spjDialog').close();
+    $('printArea').replaceChildren(el('div', {class: 'inv2 spj'}, DLG.spjPage(rows, h, total, lunas), lunas ? DLG.spjKwt(rows, h, total) : null));
+    document.body.classList.add('print-voucher');
+    if (!lunas) pesan.push('Masih ada invoice belum lunas: Kuitansi tidak dicetak.');
+    if (h.att?.includes('Bukti transfer') && !DLG.spjTransfer(list)) pesan.push('Bukti transfer tidak dicentang di cetakan: ada invoice yang belum dibayar atau dibayar lewat akun selain bank/rekening.');
+    if (!list.every(DLG.spjBisaSimpan)) pesan.push('Isian tidak disimpan (periode sudah ditutup atau invoice buatan orang lain)' + (h.no ? '.' : '; nomor SPJ diisi tangan.'));
+    if (h.sign && !(LOGO_RE.test(c.signImg || '') && LOGO_RE.test(c.stampImg || ''))) pesan.push('Tanda tangan/stempel belum lengkap diunggah di Atur.');
+    if (pesan.length) toast(pesan.join(' '));
+    Promise.all([...$('printArea').querySelectorAll('img')].map(i => i.decode().catch(() => {}))).finally(() => window.print());
+  },
+});
+$('btnSpj').onclick = () => DLG.spjOpen();
+$('spjCust').onchange = () => DLG.spjGanti();
+$('spjList').onchange = () => DLG.spjFieldsFill();
+$('btnCancelSpj').onclick = () => $('spjDialog').close();
+$('spjForm').onsubmit = e => { e.preventDefault(); DLG.spjPrint(); };
 
 /* ---------- Karyawan & penggajian ----------
    Dasar: UU 27/2026 Pelindungan Ketenagakerjaan (berlaku 28-10-2026; mencabut UU 13/2003 serta Pasal 80 huruf a dan Pasal 81 Lampiran UU 6/2023, Pasal 311),

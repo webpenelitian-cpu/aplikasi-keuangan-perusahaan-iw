@@ -3,7 +3,7 @@
 /* Modul ERP: perusahaan bersama (banyak pengguna), penjualan & CRM, pembelian & gudang, akuntansi lanjutan, dan SDM lanjutan.
    Berkas ini dimuat setelah app.js dan memakai fungsi serta data yang sama. */
 
-const APP_VERSION = '64'; // ikut tertulis di nama CACHE sw.js lewat tests/alat/sw-versi.js
+const APP_VERSION = '65'; // ikut tertulis di nama CACHE sw.js lewat tests/alat/sw-versi.js
 const ROLES = {owner: 'Pimpinan', finance: 'Keuangan', sales: 'Penjualan', warehouse: 'Gudang & pembelian', hr: 'SDM', viewer: 'Hanya lihat'};
 const ROLE_VIEWS = {sales: ['dashboard', 'transaksi', 'jualbeli', 'erp', 'hutang', 'unggah', 'laporan', 'panduan', 'pengaturan'], warehouse: ['dashboard', 'transaksi', 'jualbeli', 'erp', 'hutang', 'unggah', 'laporan', 'panduan', 'pengaturan'],
   hr: ['dashboard', 'karyawan', 'unggah', 'laporan', 'panduan', 'pengaturan'], viewer: ['dashboard', 'laporan', 'panduan', 'pengaturan']};
@@ -482,6 +482,8 @@ function efLock(locked) {
 }
 $('efFields').addEventListener('input', e => { if (e.target.dataset.money) { const n = parseMoney(e.target.value); e.target.value = n ? n.toLocaleString('id-ID') : ''; } });
 $('btnEfCancel').onclick = () => $('efDialog').close();
+// Catatan buatan anggota lain: peran terbatas tidak boleh mengubahnya
+DLG.milikOrangLain = k => limitedRole() && shadow.has(k) && recOwner.get(k) !== cloudUser?.uid;
 // Isian formulir ERP: dibaca per kolom, diperiksa, lalu disimpan (urutan pemeriksaan sama dengan sebelumnya)
 Object.assign(DLG, {
   efValue(x, el) {
