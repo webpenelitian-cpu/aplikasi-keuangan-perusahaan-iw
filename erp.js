@@ -3,7 +3,7 @@
 /* Modul ERP: perusahaan bersama (banyak pengguna), penjualan & CRM, pembelian & gudang, akuntansi lanjutan, dan SDM lanjutan.
    Berkas ini dimuat setelah app.js dan memakai fungsi serta data yang sama. */
 
-const APP_VERSION = '69'; // ikut tertulis di nama CACHE sw.js lewat tests/alat/sw-versi.js
+const APP_VERSION = '70'; // ikut tertulis di nama CACHE sw.js lewat tests/alat/sw-versi.js
 const ROLES = {owner: 'Pimpinan', finance: 'Keuangan', sales: 'Penjualan', warehouse: 'Gudang & pembelian', hr: 'SDM', viewer: 'Hanya lihat'};
 const ROLE_VIEWS = {sales: ['dashboard', 'transaksi', 'jualbeli', 'erp', 'hutang', 'unggah', 'laporan', 'panduan', 'pengaturan'], warehouse: ['dashboard', 'transaksi', 'jualbeli', 'erp', 'hutang', 'unggah', 'laporan', 'panduan', 'pengaturan'],
   hr: ['dashboard', 'karyawan', 'unggah', 'laporan', 'panduan', 'pengaturan'], viewer: ['dashboard', 'laporan', 'panduan', 'pengaturan']};
@@ -182,7 +182,7 @@ function dropForeign(groups) {
   if (!limitedRole()) return;
   let blocked = 0;
   for (const [k, g] of groups) if (foreignGroup(g)) { groups.delete(k); blocked++; }
-  if (blocked) { toast('Catatan buatan orang lain hanya bisa diubah atau dihapus pimpinan atau keuangan. Perubahan itu dibatalkan.'); setTimeout(companyRebuild, 0); }
+  if (blocked) { toast._plus = ''; toast('Catatan buatan orang lain hanya bisa diubah atau dihapus pimpinan atau keuangan. Perubahan itu dibatalkan.'); setTimeout(companyRebuild, 0); }
 }
 function persistDone(res) {
   const bad = res.find(r => r.status === 'rejected');
@@ -224,7 +224,7 @@ function companyWatch() {
       if (first) done(); else if (state) companyRebuild();
     };
     // Ditolak setelah berjalan berarti akses dicabut: muat ulang agar data tidak terus tampil
-    unwatch.push(Cloud.watchBuckets(company.id, 'buckets', (c, fc) => apply('buckets', c, fc), () => { if (remoteReady.buckets) return location.reload(); remoteReady.buckets = true; done(); }));
+    unwatch.push(Cloud.watchBuckets(company.id, 'buckets', (c, fc) => apply('buckets', c, fc), () => { if (remoteReady.buckets) return location.reload(); remoteReady.buckets = 'ditolak'; done(); }));
     // Koleksi yang tidak dibuka untuk peran ini (fin, hrdata) ditolak server: dianggap kosong
     for (const sub of ['fin', 'hrdata']) unwatch.push(Cloud.watchBuckets(company.id, sub, (c, fc) => apply(sub, c, fc), () => { remoteReady[sub] = true; done(); }));
   });
@@ -263,17 +263,88 @@ async function openCompany() {
   unwatch.push(Cloud.watchMember(cid, m => { if (!m?.active || m.role !== company.role) location.reload(); }));
   return companyOpenData(member);
 }
+// Penanda perusahaan yang sengaja tidak diisi (companyStop): tanpa internet, data pribadi tetap bisa dibuka
+const coStopKey = () => KEY + ':co-tahan:' + cloudUser.uid;
+// Perusahaan baru tidak diisi: sebabnya ditampilkan, lalu data pribadi dibuka seperti biasa. Tidak ada yang diunggah;
+// perusahaannya tetap kosong, dan hal yang sama diperiksa lagi tiap kali aplikasi dibuka
+function companyStop(text) {
+  try { localStorage.setItem(coStopKey(), company.id); } catch { /* penyimpanan penuh: tanpa internet nanti menunggu koneksi */ }
+  unwatch.forEach(f => f()); unwatch = []; company = null; remote = new Map(); remoteReady = notReady();
+  localStorage.removeItem(coMemoKey()); storeKey = KEY + ':' + cloudUser.uid;
+  if (text) alert(text + ' Data pribadi dibuka seperti biasa.');
+  return false;
+}
+Object.assign(DLG, {
+  // Kelompok yang bisa ada di perusahaan yang belum diisi: versi lama menulis kategori bawaan dari peran selain pimpinan
+  coIsi: list => list.some(b => b.n > 0 && !['categories', 'audit'].includes(b.id.split('~')[0])),
+  // fin dan hrdata tertutup untuk sebagian peran; hanya pimpinan yang mengisi, jadi hanya ia yang perlu memeriksanya
+  coSubs: () => company.role === 'owner' ? SUBS : ['buckets'],
+  // true = server memastikan belum ada catatan usaha; false = sudah berisi; null = tidak terjawab
+  async coKosong() {
+    try { return !DLG.coIsi(await Cloud.serverBuckets(company.id, DLG.coSubs())); } catch { return null; }
+  },
+  // Data pribadi bisa terbuka selagi akun ini masih anggota perusahaan (companyStop). Membuat atau bergabung ke perusahaan lain,
+  // atau menghapus akun, akan melepasnya dari perusahaan itu tanpa jalan kembali
+  async coBebas(tolak = 'Akun ini masih terhubung ke perusahaan bersama. Muat ulang aplikasi untuk membukanya.') {
+    let ada = null;
+    try { const cid = await Cloud.getCompanyId(true); ada = !!cid && !!(await Cloud.getMember(cid, true))?.active; } catch { /* ada tetap null */ }
+    if (ada !== false) toast(ada ? tolak : 'Keanggotaan perusahaan belum bisa diperiksa. Coba lagi saat tersambung internet.');
+    return ada === false;
+  },
+  coMuat: () => location.reload(),
+  // Dialog berhenti: 'lagi' atau 'pribadi' (juga lewat Esc)
+  coTanya: text => new Promise(resolve => {
+    const pilih = v => { dlg.close(); dlg.remove(); resolve(v); };
+    const dlg = el('dialog', {id: 'coStop', 'aria-labelledby': 'coStopT'}, el('h3', {id: 'coStopT', style: 'margin-top:0'}, 'Perusahaan belum bisa dibuka'), el('p', null, text), el('p', {class: 'muted'}, 'Isian di data pribadi tidak masuk ke perusahaan.'),
+      el('div', {class: 'actions'}, el('button', {type: 'button', class: 'btn', id: 'coStopP'}, 'Buka data pribadi'), el('button', {type: 'button', class: 'btn primary', id: 'coStopL'}, 'Coba lagi')));
+    document.body.append(dlg);
+    $('coStopL').onclick = () => pilih('lagi');
+    $('coStopP').onclick = () => pilih('pribadi');
+    dlg.oncancel = e => { e.preventDefault(); pilih('pribadi'); };
+    dlg.showModal();
+  }),
+  // Tidak ada yang ditulis; Coba lagi memuat ulang halaman supaya pantauan data perusahaan dimulai dari awal
+  async coUlang(text) {
+    if (await DLG.coTanya(text + ' Tidak ada yang diubah.') !== 'lagi') return companyStop('');
+    DLG.coMuat();
+    return true;
+  },
+});
+// SATU-SATUNYA jalan menulis data awal perusahaan: pimpinan, dan server memastikan perusahaannya kosong tepat sebelum diisi.
+// Hasil: data pribadi yang akan disalin, atau nilai kembali companyOpenData bila berhenti
+async function companySeed(member) {
+  if (member.role !== 'owner') return DLG.coUlang('Perusahaan ini belum selesai diisi oleh pimpinannya. Minta pimpinan membuka aplikasi lebih dulu, lalu coba lagi.');
+  for (;;) {
+    const d = await personalData(), tolak = d && DLG.ptrSalin(d);
+    if (tolak) return companyStop(tolak);
+    if (d) return await DLG.coKosong() ? d : DLG.coUlang('Data perusahaan di server belum bisa dipastikan.');
+    if (await DLG.coTanya('Data pribadi Anda belum bisa dibaca, jadi perusahaan belum diisi. Tidak ada yang berubah. Coba lagi, atau buka data pribadi dulu supaya isiannya tersinkron.') !== 'lagi') return companyStop('');
+  }
+}
 async function companyOpenData(member) {
-  let data = companyData();
-  if (bucketsFromCache && !data.accounts.length) {
+  const ditahan = localStorage.getItem(coStopKey()) === company.id && !!localStorage.getItem(KEY + ':' + cloudUser.uid);
+  if (remoteReady.buckets === 'ditolak') return DLG.coUlang('Data perusahaan ditolak server.');
+  const kosong = !companyData().accounts.length && await DLG.coKosong();
+  let data = companyData(); // sesudah menunggu: cuplikan server bisa datang selagi bertanya
+  const awal = !DLG.coIsi([...remote].filter(([k]) => DLG.coSubs().includes(k.split('/')[0])).map(([k, r]) => ({id: k.split('/')[1], n: Object.keys(r).length})));
+  if (bucketsFromCache && kosong === null) {
     // Offline dan data perusahaan belum pernah tersimpan di perangkat ini. Membuka data kosong berisiko menimpa
     // akun kas di server saat kembali online, jadi aplikasi menunggu koneksi.
     unwatch.forEach(f => f()); unwatch = []; company = null; remote = new Map(); remoteReady = notReady();
+    if (ditahan) { localStorage.removeItem(coMemoKey()); storeKey = KEY + ':' + cloudUser.uid; return false; }
     return 'offline-kosong';
   }
   setSync(!navigator.onLine ? 'Offline: memakai salinan di perangkat. Perubahan dikirim otomatis saat online.' : 'Tersinkron dengan server perusahaan');
   // Perusahaan masih kosong: pimpinan mengisinya dari data pribadi di server, yang tidak pernah dihapus
-  if (member.role === 'owner' && !data.accounts.length) { data = await personalData(); companyFresh = true; }
+  if (awal) {
+    if (!kosong) return DLG.coUlang('Data perusahaan di server belum bisa dibaca.');
+    data = await companySeed(member);
+    if (typeof data === 'boolean') return data;
+    companyFresh = true;
+  }
+  // Pimpinan masih mengirim isinya: peran lain menunggu, supaya tidak menulis kategori bawaan yang nanti kembar
+  else if (member.role !== 'owner' && !data.categories.length) return companySeed(member);
+  localStorage.removeItem(coStopKey());
   start(data);
   moveFinData();
   return true;
@@ -288,13 +359,22 @@ async function moveFinData() {
     try { await Cloud.writeBucket(company.id, 'fin', bid, r, []); await Cloud.writeBucket(company.id, 'buckets', bid, {}, ids); } catch { /* pindahan diulang otomatis saat dibuka lagi; tulis fin dulu, baru hapus yang lama */ }
   }
 }
+// Data pribadi terbaru dari server, atau null bila tidak terbaca (gagal, hanya salinan perangkat, rusak, sandi dibatalkan).
+// Data bawaan hanya bila server memastikan belum pernah ada isinya dan perangkat ini juga tidak punya
 async function personalData() {
-  let r = null; try { r = await Cloud.pull(); } catch { /* data pribadi tidak terbaca (offline): mulai dari data kosong */ }
-  if (!r?.payload) return defaultState();
-  let d = JSON.parse(r.payload);
+  try {
+    const own = KEY + ':' + cloudUser.uid;
+    if (JSON.parse(localStorage.getItem(own + '-meta'))?.dirty) return null; // ada isian yang belum terkirim: buka dan kirim dulu
+    const r = await Cloud.pull();
+    if (!r) return !localStorage.getItem(own) && await Cloud.neverSaved() ? defaultState() : null;
+    const d = r.fromCache ? null : await personalOpen(JSON.parse(r.payload));
+    return d && sanitizeState(d).accounts.length ? d : null;
+  } catch { return null; }
+}
+async function personalOpen(d) {
   while (isEnvelope(d)) {
     const pw = await askPassword({title: 'Kata sandi data pribadi', hint: 'Data pribadi Anda terenkripsi. Masukkan kata sandinya agar bisa disalin ke perusahaan.'});
-    if (pw === null) return defaultState();
+    if (pw === null) return null;
     try { d = await unseal(await deriveKey(pw, fromB64(d.salt), envIter(d)), d); } catch { toast('Kata sandi salah'); }
   }
   return d;
@@ -330,17 +410,21 @@ const myUsername = () => cloudInfo?.username || '';
 const cloudErrMsg = (e, code, special, prefix) => e?.code === code ? special : prefix + (e?.code || e?.message);
 Object.assign(ACTIONS, {
   createCompany: async () => {
+    if (DLG.ptrAda(state)) return toast(DLG.PTR_TIM);
     const name = prompt('Nama perusahaan:', state.company.name); if (!name?.trim()) return;
     if (!confirm('Seluruh data di akun ini akan disalin ke perusahaan bersama. Anggota dapat melihat data sesuai perannya, dan kata sandi enkripsi perangkat tidak dipakai lagi untuk data ini. Salinan pribadi tetap tersimpan. Lanjutkan?')) return;
     try {
       await saving; if (dirty) await pushNow();
       if (dirty) return toast('Ada isian yang belum tersimpan di server. Selesaikan dulu di Atur → Akun, lalu ulangi.');
+      if (DLG.ptrAda(state)) return toast(DLG.PTR_TIM); // bisa datang dari perangkat lain selagi isian didorong
+      if (!await DLG.coBebas()) return;
       await Cloud.createCompany(name.trim().slice(0, 120), myUsername());
       toast('Perusahaan dibuat. Memuat ulang…'); setTimeout(() => location.reload(), 1000); // data disalin saat aplikasi terbuka kembali
     } catch (e) { toast(cloudErrMsg(e, 'permission-denied', 'Ditolak server: aturan Firestore terbaru belum dipasang.', 'Gagal membuat perusahaan: ')); }
   },
   joinCompany: async () => {
     const code = prompt('Masukkan kode undangan:'); if (!code?.trim()) return;
+    if (!await DLG.coBebas()) return;
     try { await Cloud.joinCompany(code.trim().toLowerCase(), myUsername()); location.reload(); }
     catch (e) { toast(cloudErrMsg(e, 'invite-invalid', 'Kode undangan tidak berlaku.', 'Gagal bergabung: ')); }
   },
@@ -448,8 +532,8 @@ const FORMS = {
     prep: d => { if (d.to < d.date) return 'Tanggal selesai tidak boleh sebelum mulai'; d.days = workDaysBetween(d.date, d.to); d.status ||= 'draft'; return ''; }},
   kasbons: {col: 'kasbons', title: 'Kasbon', dated: true, fields: [{k: 'empId', label: 'Karyawan', type: 'select', opts: () => state.employees}, date_('date', 'Tanggal'), text('ref', 'No. bukti', true), money('amount', 'Jumlah (Rp)'), {k: 'accountId', label: 'Dibayar dari akun', type: 'select', opts: () => state.accounts}, {k: 'note', label: 'Keterangan', type: 'area'}],
     prep: d => d.amount > 0 ? '' : 'Isi jumlah',
-    after: k => { const t = state.tx.find(x => x.kasbonId === k.id), data = {type: 'out', date: k.date, ref: k.ref, amount: k.amount, accountId: k.accountId, categoryId: sysCat(ACC_KASBON.code)?.id, toAccountId: null, desc: `Kasbon ${k.ref}`, kasbonId: k.id}; if (t) Object.assign(t, data); else state.tx.push({id: uid(), created: Date.now(), ...data}); },
-    gone: k => { state.tx = state.tx.filter(x => x.kasbonId !== k.id); }},
+    after: k => { const t = state.tx.find(x => x.kasbonId === k.id), data = {type: 'out', date: k.date, ref: k.ref, amount: k.amount, accountId: k.accountId, categoryId: sysCat(ACC_KASBON.code)?.id, toAccountId: null, desc: `Kasbon ${k.ref}`, kasbonId: k.id}; if (t) DLG.txUbah(t, data); else state.tx.push({id: uid(), created: Date.now(), ...data}); },
+    gone: k => DLG.txHapus(x => x.kasbonId === k.id)},
 };
 const formKeyOf = () => ({wh: 'wh', customers: 'customers', centers: 'centers', assets: 'assets', journals: 'journals', budgets: 'budgets', contacts: 'contacts', salespeople: 'salespeople', batches: 'batches', recurring: 'recurring'}[erpTab]);
 function openForm(key, id) {
@@ -787,7 +871,9 @@ function erpReport(type, from, to, period) {
   return Object.hasOwn(ERP_REPORTS, type) ? ERP_REPORTS[type](from, to, period) : '';
 }
 Object.assign(ACTIONS, {
-  erpTab: k => { erpTab = k; renderErp(); },
+  erpTab: k => { erpTab = k; DLG.reconMulai(); renderErp(); },
+  reconPeriksa: id => { const t = state.tx.find(x => x.id === id); if (t) DLG.reconTulis(t, 'c', 'Sudah diperiksa'); },
+  moreRecon: () => { DLG.reconBatas += 200; renderErp(); },
   goDebts: () => goView('hutang'),
   newOrder: () => { orderSeedFrom = null; openOrder(); }, openOrder: id => openOrder(id),
   delOrdLine: n => { ordLines.splice(+n, 1); if (!ordLines.length) ordLines.push({itemId: '', qty: 1, price: 0}); renderOrdLines(); },
@@ -824,7 +910,8 @@ const last6 = () => Array.from({length: 6}, (_, i) => addMonths(today().slice(0,
 const sameDayPrev = () => { const now = today(), ym = addMonths(now.slice(0, 7), -1), end = lastDayOf(ym), d = ym + now.slice(7); return d > end ? end : d; };
 function salesIn(from, to) {
   const st = M().stock, list_ = state.trades.filter(t => t.kind === 'sale' && inRange(t.date, from, to)), rets = state.returns.filter(r => r.kind === 'sale' && inRange(r.date, from, to));
-  return {n: list_.length, rev: list_.reduce((s, t) => s + tradeTotal(t), 0) - rets.reduce((s, r) => s + r.dpp, 0),
+  return {n: list_.length, rev: list_.reduce((s, t) => s + DLG.ptrNet(t), 0) - rets.reduce((s, r) => s + DLG.ptrRetNet(r), 0),
+    gross: list_.reduce((s, t) => s + tradeTotal(t), 0) - rets.reduce((s, r) => s + r.dpp, 0), // harga penuh, pembanding piutang
     hpp: list_.reduce((s, t) => s + (st.cogs.get(t.id) || 0), 0) - rets.reduce((s, r) => s + (st.rcost.get(r.id) || 0), 0)};
 }
 function delta(now, prev) {
@@ -878,7 +965,7 @@ function salesDash() {
   const target = state.budgets.filter(b => b.year === now.slice(0, 4) && ['4-101', '4-102'].includes(catOf(b.categoryId)?.code)).reduce((s, b) => s + b.amount, 0) / 12;
   const q90 = state.orders.filter(o => o.kind === 'quote' && o.status !== 'draft' && o.date >= days(now, -90)), won = q90.filter(orderNext).length;
   const so = openOrders('so'), backlog = so.reduce((s, o) => s + orderRemain(o).reduce((x, l) => x + l.qty * l.price, 0), 0);
-  const ar = debtTotals('piutang'), rev90 = salesIn(days(now, -90), now).rev, dso = rev90 > 0 ? ar.open / (rev90 / 90) : 0;
+  const ar = debtTotals('piutang'), rev90 = salesIn(days(now, -90), now).gross, dso = rev90 > 0 ? ar.open / (rev90 / 90) : 0;
   const expiring = state.orders.filter(o => o.kind === 'quote' && o.status !== 'cancelled' && o.due && o.due <= days(now, 7) && !orderNext(o));
   const prod = new Map(), cust = new Map();
   state.trades.forEach(t => {
@@ -896,7 +983,7 @@ function salesDash() {
       ['Pesanan belum selesai', rp(backlog), '', `${so.length} pesanan`], ['Umur piutang rata-rata', rev90 > 0 ? Math.round(dso) + ' hari' : '—', '', `Piutang ${rp(ar.open)}`]],
     chart: trend('Tren penjualan 6 bulan', [{name: 'Penjualan', vals: last6().map(x => salesIn(x + '-01', lastDayOf(x)).rev)}]),
     side: panel('Umur piutang', meterRows(aging('piutang')), ''),
-    panels: [panel('Produk terlaris bulan ini', top(prod).map(([id, v]) => tr(txt(itemOf(id)?.name), rp(v))), 'Belum ada penjualan.'), panel('Pelanggan terbesar bulan ini', top(cust).map(([c, v]) => tr(txt(c), rp(v))), 'Belum ada penjualan.'),
+    panels: [panel('Produk terlaris bulan ini (harga jual)', top(prod).map(([id, v]) => tr(txt(itemOf(id)?.name), rp(v))), 'Belum ada penjualan.'), panel('Pelanggan terbesar bulan ini (harga jual)', top(cust).map(([c, v]) => tr(txt(c), rp(v))), 'Belum ada penjualan.'),
       panel('Pesanan perlu diproses', so.slice(0, 6).map(o => tr(txt(o.ref), txt(partyName(o)))), 'Semua pesanan selesai.'), panel('Tagihan perlu diikuti', dueSoon('piutang', 7).slice(0, 6).map(debtRow), 'Tidak ada tagihan mendesak.'),
       panel('Kinerja tenaga penjual', state.salespeople.slice(0, 6).map(s => { const v = salesBy(s.id, ym); return tr(txt(s.name), s.target ? pct(v / s.target * 100) + ' dari target' : '—', rp(v)); }), 'Isi tenaga penjual di ERP.'),
       panel('Tindak lanjut pelanggan', followUp.slice(0, 6).map(c => tr(txt(custOf(c.customerId)?.name), fmtDate(c.next), txt(c.channel))), 'Tidak ada tindak lanjut jatuh tempo.')]});
@@ -1001,7 +1088,7 @@ const balances = () => [...state.accounts.map(a => tr(accLabelEl(a), rp(balance(
 function financeDash() {
   const now = today(), ym = now.slice(0, 7), ar = debtTotals('piutang'), ap = debtTotals('utang');
   const tax = [ACC_PPH21, ACC_BPJS, ACC_PPN, ACC_PPN_WAPU, ACC_PPH_POT].reduce((s, a) => s + Math.max(0, journalBal(a)), 0);
-  const curA = totalBalance() + ar.open + stockValue(), curL = ap.open + tax, rv = runway(), rev90 = salesIn(days(now, -90), now).rev;
+  const curA = totalBalance() + ar.open + stockValue(), curL = ap.open + tax, rv = runway(), rev90 = salesIn(days(now, -90), now).gross;
   const buy90 = state.trades.filter(t => t.kind === 'purchase' && t.date >= days(now, -90)).reduce((s, t) => s + tradeTotal(t), 0), inM = cashOf(ym, 'in'), outM = cashOf(ym, 'out');
   return dashPage({title: 'Dasbor Keuangan', sub: 'Likuiditas, tagihan, dan kewajiban pajak.', alerts: [...integrityIssues(), ...obligations().filter(o => o[0] !== 'ok')],
     kpis: [['Kas & bank', rp(totalBalance()), '', `Daya tahan ${rv ? num1(rv) + ' bulan' : '—'}`], ['Arus kas bulan ini', rp(inM - outM), inM - outM >= 0 ? 'in' : 'out', `Masuk ${shortRp(inM)} · keluar ${shortRp(outM)}`], ['Rasio lancar', curL ? num1(curA / curL) + '×' : '—', '', 'Aset lancar ÷ utang lancar'],
@@ -1159,16 +1246,53 @@ function sanitizeMore(d) {
 
 /* Tab ERP tambahan */
 let reconAcc = '';
+Object.assign(DLG, {
+  reconBatas: 200, // baris yang ditampilkan
+  reconAwal: new Map(), // id -> tanda Cocok sebelum diubah di tampilan ini, supaya baris yang baru dicentang tidak berpindah
+  reconMulai() { DLG.reconBatas = 200; DLG.reconAwal.clear(); },
+  // Yang belum cocok tampil dulu, lalu tanda lama yang perlu diperiksa ulang; urutan tanggal di dalam kelompok tetap
+  reconUrut(rows) { const sisi = t => DLG.reconAwal.get(t.id) ?? DLG.reconSisi(t, reconAcc); return ['', 'l', 'c'].flatMap(s => rows.filter(t => sisi(t) === s)); },
+  reconSisa: n => n > DLG.reconBatas && el('p', {class: 'muted', style: 'text-align:center'}, `Ditampilkan ${DLG.reconBatas} dari ${n} transaksi. `, el('button', {class: 'btn', 'data-act': 'moreRecon'}, `Tampilkan ${Math.min(200, n - DLG.reconBatas)} berikutnya`)),
+  reconCentang(kotak) {
+    const t = state.tx.find(x => x.id === kotak.dataset.clr); if (!t) return;
+    if (!DLG.reconTulis(t, kotak.checked ? 'c' : '', kotak.checked ? 'Cocok' : 'Batal cocok')) kotak.checked = !!DLG.reconSisi(t, reconAcc);
+  },
+  // Tanda Cocok di rekening yang sedang dibuka; false bila bulannya sudah tutup buku
+  reconTulis(t, v, kata) {
+    if (isLocked(t.date)) { toast(`${ymLabel(t.date.slice(0, 7))} sudah tutup buku; tanda Cocok tidak bisa diubah. Pimpinan bisa membuka periode di Atur, kartu Tutup Buku & Jejak Audit.`); return false; }
+    const versi = DLG.versi(state), sisi = DLG.reconSisi(t, reconAcc);
+    if (!DLG.reconAwal.has(t.id)) DLG.reconAwal.set(t.id, sisi);
+    DLG.reconSetel(t, reconAcc, v);
+    log('ubah', 'rekonsiliasi', t.id, `${kata} di ${accName(reconAcc)} · ${txSummary(t)}`);
+    save();
+    if (DLG.versi(state) > versi) saving.then(() => alert('Tanda Cocok pada mutasi sekarang dicatat untuk tiap rekening. Muat ulang aplikasi ini di semua perangkat, termasuk milik anggota tim. Perangkat dengan versi lama bisa menghapus tanda per rekening.' + (company ? '' : REMOTE.v5().length ? ' Cadangan data sebelumnya bisa diunduh di Atur, kartu Backup & Pulihkan. Unduh sekarang bila diperlukan: cadangan itu dihapus saat Anda keluar dari akun, termasuk keluar otomatis setelah 1 jam.' : ' Cadangan otomatis tidak muat di perangkat ini; unduh backup di Atur.')));
+    return true;
+  },
+  // Mutasi yang menurut jejak audit sudah dicocokkan di rekening ini tetapi tandanya tidak ada lagi (dihapus versi lama aplikasi)
+  reconHilang(rows) {
+    const cari = new Set(rows.filter(t => t.type === 'transfer' && !DLG.reconSisi(t, reconAcc)).map(t => t.id)), hilang = new Set(), nama = accName(reconAcc);
+    for (const a of cari.size ? state.audit : []) {
+      if (a.ent !== 'rekonsiliasi' || !cari.has(a.id)) continue;
+      if (['Cocok', 'Sudah diperiksa'].some(k => a.info.startsWith(`${k} di ${nama} · `))) hilang.add(a.id);
+      else if (a.info.startsWith(`Batal cocok di ${nama} · `) || (a.info.startsWith('Tanda Cocok gugur di ') && ` dan ${a.info.split(' karena ')[0].replace('Tanda Cocok gugur di ', '')} dan `.includes(` dan ${nama} dan `))) hilang.delete(a.id);
+    }
+    return hilang;
+  },
+  reconLencana(t, hilang) {
+    if (DLG.reconSisi(t, reconAcc) === 'l') return [el('span', {class: 'badge warn', title: 'Dulu satu tanda berlaku untuk kedua rekening. Cocokkan dengan rekening koran rekening ini.'}, 'Tanda lama'), ' ', el('button', {class: 'btn sm', 'data-act': 'reconPeriksa', 'data-id': t.id}, 'Sudah diperiksa')];
+    return hilang.has(t.id) ? el('span', {class: 'badge warn', title: 'Pernah dicocokkan di rekening ini, tetapi tandanya terhapus, biasanya oleh perangkat dengan versi lama. Periksa lagi.'}, 'Tanda hilang') : null;
+  },
+});
 // Rekonsiliasi bank: transaksi yang sudah cocok dengan rekening koran, saldo cocok, dan riwayatnya
 function reconView(go, table, td, h3) {
   reconAcc = state.accounts.some(a => a.id === reconAcc) ? reconAcc : state.accounts[0]?.id || '';
   const a = state.accounts.find(x => x.id === reconAcc), rows = sorted(state.tx.filter(t => effect(t, reconAcc) !== 0));
-  const cleared = (a?.opening || 0) + rows.reduce((s, t) => s + (t.cleared ? effect(t, reconAcc) : 0), 0), open_ = rows.filter(t => !t.cleared);
+  const cocok = (a?.opening || 0) + rows.reduce((s, t) => s + (DLG.reconSisi(t, reconAcc) ? effect(t, reconAcc) : 0), 0), open_ = rows.filter(t => !DLG.reconSisi(t, reconAcc)), hilang = DLG.reconHilang(rows);
   return go(el('div', {class: 'toolbar'}, el('label', {class: 'f'}, 'Akun', el('select', {id: 'reconAcc'}, state.accounts.map(x => el('option', {value: x.id, selected: x.id === reconAcc}, x.name)))),
     el('label', {class: 'f'}, 'Saldo rekening koran (Rp)', el('input', {id: 'reconStmt', inputmode: 'numeric'})), el('button', {class: 'btn primary', 'data-act': 'saveRecon'}, 'Simpan rekonsiliasi')),
-    el('div', {class: 'tsum', id: 'reconSum', 'data-book': cleared, style: 'margin-bottom:12px'}, 'Saldo buku yang sudah cocok ', el('b', null, rp(cleared)), ' · Saldo buku keseluruhan ', el('b', null, rp(balance(reconAcc))), ` · ${open_.length} transaksi belum dicocokkan`),
-    table(['Cocok', 'Tanggal', 'No. bukti', 'Uraian', 'Jumlah'], rows.slice(0, 200).map(t => el('tr', null, td('Cocok', el('input', {type: 'checkbox', 'data-clr': t.id, checked: !!t.cleared, 'aria-label': 'Cocok dengan rekening koran'})), td('Tanggal', fmtDate(t.date)), td('No. bukti', t.ref), td('Uraian', t.desc), td('Jumlah', rp(effect(t, reconAcc)), 'num'), el('td', {class: 'no-print'}))), 'Belum ada transaksi di akun ini.'),
-    h3('Riwayat rekonsiliasi'), table(['Tanggal', 'Akun', 'Rekening koran', 'Saldo cocok', 'Selisih'], sorted(state.recons).slice(0, 12).map(r => el('tr', null, td('Tanggal', fmtDate(r.date)), td('Akun', accName(r.accountId)), td('Rekening koran', rp(r.stmt), 'num'), td('Saldo cocok', rp(r.book), 'num'), td('Selisih', rp(r.diff), 'num ' + (r.diff ? 'out' : '')), el('td', {class: 'no-print'}))), 'Belum ada rekonsiliasi.'));
+    el('div', {class: 'tsum', id: 'reconSum', 'data-book': cocok, 'data-lama': rows.filter(t => DLG.reconSisi(t, reconAcc) === 'l').length, style: 'margin-bottom:12px'}, 'Saldo buku yang sudah cocok ', el('b', null, rp(cocok)), ' · Saldo buku keseluruhan ', el('b', null, rp(balance(reconAcc))), ` · ${open_.length} transaksi belum dicocokkan`),
+    table(['Cocok', 'Tanggal', 'No. bukti', 'Uraian', 'Jumlah'], DLG.reconUrut(rows).slice(0, DLG.reconBatas).map(t => el('tr', null, td('Cocok', el('input', {type: 'checkbox', 'data-clr': t.id, checked: !!DLG.reconSisi(t, reconAcc), 'aria-label': 'Cocok dengan rekening koran'})), td('Tanggal', fmtDate(t.date)), td('No. bukti', t.ref), td('Uraian', t.desc), td('Jumlah', rp(effect(t, reconAcc)), 'num'), el('td', {class: 'no-print'}, DLG.reconLencana(t, hilang)))), 'Belum ada transaksi di akun ini.'),
+    DLG.reconSisa(rows.length) || '', h3('Riwayat rekonsiliasi'), table(['Tanggal', 'Akun', 'Rekening koran', 'Saldo cocok', 'Selisih'], sorted(state.recons).slice(0, 12).map(r => el('tr', null, td('Tanggal', fmtDate(r.date)), td('Akun', accName(r.accountId)), td('Rekening koran', rp(r.stmt), 'num'), td('Saldo cocok', rp(r.book), 'num'), td('Selisih', rp(r.diff), 'num ' + (r.diff ? 'out' : '')), el('td', {class: 'no-print'}))), 'Belum ada rekonsiliasi.'));
 }
 function renderErpMore(box, table, td, open, add, h3) {
   const go = (...nodes) => { box.replaceChildren(...nodes); return true; };
@@ -1181,16 +1305,13 @@ function renderErpMore(box, table, td, open, add, h3) {
   return false;
 }
 document.addEventListener('change', e => {
-  if (e.target.id === 'reconAcc') { reconAcc = e.target.value; return renderErp(); }
-  const id = e.target.dataset?.clr; if (!id) return;
-  const t = state.tx.find(x => x.id === id); if (!t) return;
-  if (e.target.checked) t.cleared = true; else delete t.cleared;
-  save();
+  if (e.target.id === 'reconAcc') { reconAcc = e.target.value; DLG.reconMulai(); return renderErp(); }
+  if (e.target.dataset?.clr) DLG.reconCentang(e.target);
 });
 document.addEventListener('input', e => { if (e.target.id !== 'reconStmt') return; const n = parseNum(e.target.value); e.target.value = n ? n.toLocaleString('id-ID') : ''; const sum = $('reconSum'), b = +sum.dataset.book, d = n - b; sum.querySelector('[data-selisih]')?.remove(); sum.append(el('span', {'data-selisih': ''}, ' · Selisih ', el('b', {class: d ? 'out' : 'in'}, rp(d)))); });
 
 /* Penjualan: tenaga penjual, batas kredit, harga pelanggan */
-const salesBy = (id, ym) => state.trades.reduce((s, t) => t.kind === 'sale' && t.salesId === id && t.date.startsWith(ym) ? s + tradeTotal(t) : s, 0);
+const salesBy = (id, ym) => state.trades.reduce((s, t) => t.kind === 'sale' && t.salesId === id && t.date.startsWith(ym) ? s + DLG.ptrNet(t) : s, 0);
 const custByName = name => state.customers.find(c => c.name === String(name).trim());
 const custOpen = name => state.debts.reduce((s, d) => d.kind === 'piutang' && d.party === name ? s + Math.max(0, remainOf(d)) : s, 0);
 const custPrice = (itemPrice, name) => Math.round(itemPrice * (1 - (custByName(name)?.disc || 0) / 100));
@@ -1308,6 +1429,8 @@ Object.assign(ACTIONS, {
     const stmt = parseNum($('reconStmt').value), book = +$('reconSum').dataset.book;
     if (!$('reconStmt').value) return toast('Isi saldo rekening koran');
     const r = {id: uid(), created: Date.now(), date: today(), accountId: reconAcc, stmt, book, diff: stmt - book};
+    const lama = +$('reconSum').dataset.lama;
+    if (lama) toast._plus = `Ada ${lama} tanda lama yang belum diperiksa ulang`;
     state.recons.push(r); log('tambah', 'rekonsiliasi', r.id, `${accName(reconAcc)} · koran ${rp(stmt)} · selisih ${rp(r.diff)}`); save(); toast(r.diff ? 'Tersimpan, masih ada selisih ' + rp(r.diff) : 'Rekonsiliasi cocok');
   },
   prFromReorder: () => {
@@ -1319,7 +1442,7 @@ Object.assign(ACTIONS, {
 const MORE_REPORTS = {
   komisi(from, to, period) {
     const td = v => el('td', null, v), n = v => el('td', {class: 'num'}, v);
-    const rows = state.salespeople.map(s => { const v = state.trades.reduce((x, t) => t.kind === 'sale' && t.salesId === s.id && inRange(t.date, from, to) ? x + tradeTotal(t) : x, 0); return [s, v]; });
+    const rows = state.salespeople.map(s => { const v = state.trades.reduce((x, t) => t.kind === 'sale' && t.salesId === s.id && inRange(t.date, from, to) ? x + DLG.ptrNet(t) : x, 0); return [s, v]; });
     return [kopEl('Penjualan dan Komisi', period), tbl(thead(th('Nama'), th('Penjualan', 1), th('Komisi %', 1), th('Komisi', 1)),
       rows.length ? rows.map(([s, v]) => el('tr', null, td(s.name), n(rp(v)), n(`${String(s.rate).replace('.', ',')}%`), n(rp(v * s.rate / 100)))) : el('tr', null, el('td', {colspan: 4, class: 'muted'}, 'Belum ada tenaga penjual.')),
       el('tr', {class: 'total'}, td('Total'), n(rp(rows.reduce((s, r) => s + r[1], 0))), td(), n(rp(rows.reduce((s, r) => s + r[1] * r[0].rate / 100, 0))))), signEl()];

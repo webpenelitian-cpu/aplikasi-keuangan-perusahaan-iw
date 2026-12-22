@@ -119,11 +119,13 @@ export async function pull() {
 // Bentrok: server sudah berubah sejak versi yang menjadi dasar isi perangkat (`base`). Pengecualian hanya untuk tulisan
 // perangkat ini sendiri yang sampai di server tetapi jawabannya hilang (`sent`: cap kiriman yang pernah dicoba).
 export const clash = (cur, w) => !!cur && cur.updatedAt !== w.base && !(cur.deviceId === w.deviceId && w.sent.includes(cur.updatedAt));
-// Kemampuan klien ini, ditulis di meta. Aturan server menolak klien yang kemampuannya di bawah penulis terakhir (P-0348 B)
-export const PROTO = 1;
+// Penanda di meta: kemampuan yang dibutuhkan untuk membaca isinya (2 = tanda Cocok per rekening atau harga beli perantara). Aturan server menolak penanda yang
+// lebih rendah dari penulis terakhir (P-0348 B), jadi penanda server yang dipahami klien ini tidak pernah diturunkan
+export const PROTO = 2;
+export const penanda = (cur, butuh = 1) => Math.max(butuh, Number.isInteger(cur?.proto) && cur.proto <= PROTO ? cur.proto : 0);
 
 // Simpan ke server secara atomik; bila bentrok, penyimpanan ditolak agar perubahan perangkat lain tidak tertimpa
-export async function push(payload, updatedAt, deviceId, base, sent) {
+export async function push(payload, updatedAt, deviceId, base, sent, butuh) {
   const n = Math.max(1, Math.ceil(payload.length / CHUNK));
   await F.runTransaction(db, async tx => {
     const snap = await tx.get(dataDoc('meta'));
@@ -131,7 +133,7 @@ export async function push(payload, updatedAt, deviceId, base, sent) {
     if (clash(cur, {deviceId, base, sent})) throw err('conflict');
     for (let i = 0; i < n; i++) tx.set(dataDoc('c' + i), {s: payload.slice(i * CHUNK, (i + 1) * CHUNK)});
     for (let i = n; i < (cur?.chunks || 0); i++) tx.delete(dataDoc('c' + i));
-    tx.set(dataDoc('meta'), {chunks: n, updatedAt, deviceId, encrypted: payload.startsWith('{"enc":1'), proto: PROTO});
+    tx.set(dataDoc('meta'), {chunks: n, updatedAt, deviceId, encrypted: payload.startsWith('{"enc":1'), proto: penanda(cur, butuh)});
   });
 }
 
@@ -188,12 +190,14 @@ export async function signOut() {
 /* ---------- Perusahaan bersama: anggota, peran, undangan, data per kelompok ---------- */
 const coDoc = (cid, ...p) => F.doc(db, 'companies', cid, ...p);
 
-export async function getCompanyId() {
-  const snap = await F.getDoc(F.doc(db, 'users', user.uid));
+// server = true: hanya jawaban server, gagal bila tidak tersambung
+const readDoc = (ref, server) => server ? F.getDocFromServer(ref) : F.getDoc(ref);
+export async function getCompanyId(server) {
+  const snap = await readDoc(F.doc(db, 'users', user.uid), server);
   return snap.exists() ? snap.data().companyId || null : null;
 }
 export async function getCompany(cid) { const s = await F.getDoc(coDoc(cid)); return s.exists() ? s.data() : null; }
-export async function getMember(cid) { const s = await F.getDoc(coDoc(cid, 'members', user.uid)); return s.exists() ? s.data() : null; }
+export async function getMember(cid, server) { const s = await readDoc(coDoc(cid, 'members', user.uid), server); return s.exists() ? s.data() : null; }
 
 export async function createCompany(name, memberName) {
   const ref = F.doc(F.collection(db, 'companies'));
@@ -242,6 +246,12 @@ export function watchBuckets(cid, sub, cb, onDenied) {
     cb(snap.docChanges().map(c => ({id: c.doc.id, removed: c.type === 'removed', r: c.doc.data().r || {}})), snap.metadata.fromCache);
   }, onDenied);
 }
+// Jawaban server, bukan salinan perangkat; gagal = galat. [{id, n}] = kelompok dan banyaknya catatan
+export async function serverBuckets(cid, subs) {
+  const s = await Promise.all(subs.map(sub => F.getDocsFromServer(F.collection(db, 'companies', cid, sub))));
+  return s.flatMap(x => x.docs.map(d => ({id: d.id, n: Object.keys(d.data().r || {}).length})));
+}
+export const neverSaved = async () => !(await F.getDocFromServer(dataDoc('meta'))).exists();
 // Satu kelompok = satu penulisan; hanya data yang berubah yang ditimpa, jadi dua pengguna tidak saling menghapus
 export function writeBucket(cid, sub, id, set, del) {
   const data = {r: {...set}}, paths = Object.keys(set).map(k => new F.FieldPath('r', k));

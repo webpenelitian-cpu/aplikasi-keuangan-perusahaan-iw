@@ -270,6 +270,14 @@ Object.assign(XL, {
     const used = custOpen(cust.name) + (pending.get(cust.name) || 0) + tradePay(d); pending.set(cust.name, used - custOpen(cust.name));
     if (used > cust.limit) { const m = `Melebihi batas kredit ${cust.name}: ${rp(cust.limit)}`; if (!canApprove()) throw new Error(m + '. Perlu persetujuan pimpinan atau keuangan'); g.row.warn = m; }
   },
+  // Harga beli perantara (kosong = jasa sendiri, diperingatkan di bagan akun GMJ)
+  tradeCost(d, v, g) {
+    if (v.cost) d.cost = v.cost;
+    const err = d.cost ? DLG.costError(d) : '';
+    if (err) throw new Error(err);
+    if (DLG.ptrPerlu(d)) throw new Error('Invoice perantara pertama harus dibuat lewat Jual/Beli, supaya perangkat yang masih versi lama terlihat dulu');
+    if (DLG.costWarn(d)) g.row.warn = DLG.costWarn(d);
+  },
   tradeOne(kind, g, cust, cands, pending) {
     const v = g.v, sale = kind === 'sale';
     XL.tradeOpen(v);
@@ -277,6 +285,7 @@ Object.assign(XL, {
     const due = XL.tradeDue(v, sale, cust, credit);
     const d = {...XL.tradeHead(kind, v, g, sale, credit, cands.length), ...XL.tradeParty(v, sale, acc, due), ...XL.tradeWapu(v, sale, cust), ...XL.tradeTail(v, sale, cust)};
     Object.assign(d, taxCalc(d));
+    if (sale) XL.tradeCost(d, v, g);
     if (tradeTotal(d) <= 0 || tradePay(d) <= 0) throw new Error('Total harus lebih dari 0');
     if (sale && credit && cust?.limit) XL.tradeLimit(d, g, cust, pending);
     cands.push(d);
@@ -321,6 +330,16 @@ function pkwtCheck(r) {
   if (r.endDate <= r.joinDate) throw new Error('Tanggal berakhir harus setelah tanggal mulai');
   if (DLG.pkwtOver(r.joinDate, r.endDate)) throw new Error('PKWT paling lama 4 tahun: 2 tahun dan paling banyak 2 kali perpanjangan masing-masing 1 tahun (UU 27/2026 Pasal 82 ayat (2))');
 }
+Object.assign(XL, {
+  txKunci: t => JSON.stringify([t.date, t.type, t.accountId, t.toAccountId || null, t.categoryId || null, t.amount, norm(t.desc)]),
+  // Baris tanpa No. Bukti yang isinya sama dengan catatan yang ada atau baris lain di berkas: ditandai saja, karena dua transaksi kembar bisa sah
+  txKembar(t, v, x) {
+    x.kembar ||= new Map(state.tx.map(y => [XL.txKunci(y), 0]));
+    const k = XL.txKunci(t), baris = x.kembar.get(k); if (baris === undefined) x.kembar.set(k, x.line);
+    if (v.ref || baris === undefined) return '';
+    return baris ? `Isinya sama dengan baris ${baris} di file ini. Tetap disimpan; periksa apakah tercatat dua kali.` : 'Mungkin sudah ada di aplikasi (tanggal, akun, jumlah, dan uraian sama). Tetap disimpan; hapus baris ini dari file bila ganda.';
+  },
+});
 function txRefCheck(v, x) {
   if (!v.ref) return;
   const k = norm(v.ref);
@@ -345,7 +364,8 @@ const UNGGAH = {
   sale: {title: 'Penjualan', group: 'Penjualan', roles: ['sales'], desc: 'Faktur penjualan. Satu baris satu barang; baris dengan No. Bukti sama menjadi satu faktur.',
     cols: [R('date', 'Tanggal', 'date', {ex: '31/10/2026'}), R('ref', 'No. Bukti', 'text', {max: 40, ex: 'INV-2610-001', note: 'Sama untuk semua barang dalam satu faktur.'}), C('party', 'Pelanggan', 'text', {list: 'pelanggan', ex: 'PT Maju Bersama', note: 'Wajib untuk penjualan kredit.'}), R('item', 'Kode Barang', 'text', {list: 'barang', ex: 'BRG-001', note: 'Kode atau nama barang yang sudah ada di aplikasi.'}),
       R('qty', 'Jumlah', 'qty', {ex: 2}), C('price', 'Harga Satuan (Rp)', 'money', {ex: 150000, note: 'Kosong berarti harga barang setelah diskon pelanggan.'}), C('discount', 'Diskon Faktur (Rp)', 'money', {ex: 0, note: 'Dibaca dari baris pertama faktur.'}), R('pay', 'Cara Bayar', 'enum', {opts: PAY, ex: 'Kredit'}), C('account', 'Akun Kas/Bank', 'text', {list: 'akun', ex: '', note: 'Wajib bila tunai.'}), C('due', 'Jatuh Tempo', 'date', {ex: '30/11/2026', note: 'Kosong berarti mengikuti tempo pelanggan.'}),
-      C('sales', 'Tenaga Penjual', 'text', {list: 'penjual'}), C('wapu', 'WAPU', 'bool', {ex: 'Tidak', note: 'Kosong berarti mengikuti data pelanggan.'}), C('cut', 'Dipotong PPh', 'bool', {note: 'Kosong berarti mengikuti status WAPU.'}), C('poNo', 'No. PO Pelanggan', 'text', {max: 60}), ...TRADE_TAIL],
+      C('sales', 'Tenaga Penjual', 'text', {list: 'penjual'}), C('wapu', 'WAPU', 'bool', {ex: 'Tidak', note: 'Kosong berarti mengikuti data pelanggan.'}), C('cut', 'Dipotong PPh', 'bool', {note: 'Kosong berarti mengikuti status WAPU.'}), C('poNo', 'No. PO Pelanggan', 'text', {max: 60}), ...TRADE_TAIL,
+      C('cost', 'Harga Beli Perantara (Rp)', 'money', {note: 'Hanya untuk jasa yang uangnya diteruskan ke pemasok: jumlah harga beli satu faktur. Dibaca dari baris pertama faktur.'})],
     row: tradeRow('sale'), finish: tradeFinish('sale')},
   contacts: {title: 'Riwayat kontak', group: 'Penjualan', roles: ['sales'], desc: 'Catatan kunjungan, telepon, dan tindak lanjut pelanggan.',
     cols: [R('customer', 'Pelanggan', 'text', {list: 'pelanggan', ex: 'PT Maju Bersama'}), R('date', 'Tanggal', 'date', {ex: '31/10/2026'}), C('channel', 'Cara', 'text', {max: 60, ex: 'Kunjungan'}), C('next', 'Tindak Lanjut', 'date', {ex: '07/11/2026'}), C('note', 'Catatan', 'text', {max: 300, ex: 'Minta penawaran baru'})],
@@ -435,10 +455,11 @@ const UNGGAH = {
       if (to?.id === a.id) throw new Error('Akun asal dan tujuan harus berbeda');
       const center = v.center ? ref(state.centers, v.center, 'Pusat biaya', 'code', 'name') : null;
       txRefCheck(v, x);
-      return {label: `${v.ref || 'Otomatis'} · ${rp(v.amount)}`, mode: 'baru', apply() {
+      const isi = {type: v.type, date: v.date, amount: v.amount, accountId: a.id, desc: v.desc, categoryId: cat?.id || null, toAccountId: to?.id || null}, warn = XL.txKembar(isi, v, x);
+      return {label: `${v.ref || 'Otomatis'} · ${rp(v.amount)}`, mode: 'baru', ...(warn && {warn, kembar: true}), apply() {
         let r = v.ref;
         if (!r) { const base = nextRef(v.type, v.date), pre = base.slice(0, base.lastIndexOf('-') + 1); let n = parseInt(base.slice(pre.length)); r = base; while (x.refs.has(norm(r))) r = pre + String(++n).padStart(3, '0'); }
-        const t = {id: uid(), created: Date.now(), type: v.type, date: v.date, ref: r, amount: v.amount, accountId: a.id, desc: v.desc, categoryId: cat?.id || null, toAccountId: to?.id || null}; if (center) t.centerId = center.id;
+        const {type, date, ...lain} = isi, t = {id: uid(), created: Date.now(), type, date, ref: r, ...lain}; if (center) t.centerId = center.id;
         state.tx.push(t); log('tambah', 'transaksi', t.id, txSummary(t));
       }};
     }},
@@ -1283,7 +1304,7 @@ function ugSave() {
   ugRunSync(); // diperiksa ulang serentak tepat sebelum disimpan: data tidak bisa berubah di antara pemeriksaan dan penyimpanan
   const p = ugPlan, s = UNGGAH[p.key]; if (p.fatal || p.errors) return toast('Masih ada baris yang perlu diperbaiki');
   const go = p.items.filter(i => i.apply); if (!go.length) return toast('Tidak ada data baru untuk disimpan');
-  const n = p.added + p.changed; if (!confirm(`Simpan ${n.toLocaleString('id-ID')} data ${s.title.toLowerCase()} dari ${ugName}?`)) return;
+  const n = p.added + p.changed, kembar = go.filter(i => i.kembar).length; if (!confirm(`Simpan ${n.toLocaleString('id-ID')} data ${s.title.toLowerCase()} dari ${ugName}?${kembar ? `\n\nPerhatian: ${kembar} baris mungkin tercatat dua kali (lihat kolom Catatan).` : ''}`)) return;
   const backup = JSON.stringify(state);
   try {
     go.forEach(i => i.apply());

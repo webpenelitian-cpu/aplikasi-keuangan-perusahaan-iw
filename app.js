@@ -32,7 +32,7 @@ const BRAND_LOGO = 'icons/logo-gmj.png';
 // Titipan pelanggan untuk transaksi perantara. Kode 2-110 (bukan 2-103 seperti di dokumen B6) karena 2-101 dan 2-103..2-107
 // sudah dipakai akun sistem aplikasi (2-103 = Utang PPh 21).
 const TITIPAN = {code: '2-110', in: 'Titipan pelanggan perantara (diterima)', out: 'Titipan pelanggan perantara (diteruskan)'};
-const DATA_VERSION = 5; // naikkan bila struktur data berubah; versi lama aplikasi tidak boleh menimpa data yang lebih baru
+const DATA_VERSION = 6; // tertinggi yang dipahami; yang ditulis: DLG.versi. Naikkan bila struktur data berubah; versi lama aplikasi tidak boleh menimpa data yang lebih baru
 const STORE_WARN = 3500000; // peringatan sebelum penyimpanan perangkat (sekitar 5 juta karakter) penuh
 
 // Akun sistem untuk jurnal otomatis (double entry)
@@ -302,6 +302,7 @@ const invExtra = o => {
   if (s) r.subject = s;
   if (q) r.qrText = q;
   if (o?.sign === true) r.sign = true;
+  if (absNum(o?.cost) > 0) r.cost = absNum(o.cost); // perantara (P-0368): harga beli yang diteruskan ke pemasok
   const spj = spjExtra(o?.spj);
   if (spj) r.spj = spj;
   return r;
@@ -345,8 +346,15 @@ const CLEAN = {
       date: cleanDate(o.date), ref: cleanStr(o.ref, 40), amount: absNum(o.amount),
       accountId: cleanId(o.accountId), toAccountId: optId(o.toAccountId), categoryId: optId(o.categoryId), desc: cleanStr(o.desc)};
     copyIds(x, o, ['debtId', 'tradeId', 'payrollId', 'returnId', 'kasbonId']);
-    if (o.cleared === true) x.cleared = true;
+    CLEAN.txCocok(x, o);
     return copyIds(x, o, ['centerId']);
+  },
+  // Tanda Cocok: `cleared` (masuk/keluar, dan tanda lama mutasi) atau `clearedSide` (mutasi: sisi akun asal lalu akun tujuan;
+  // c = cocok, l = bawaan tanda lama yang belum diperiksa ulang, - = belum)
+  txCocok(x, o) {
+    const sisi = typeof o.clearedSide === 'string' && x.type === 'transfer' ? o.clearedSide : '';
+    if (o.cleared === true) x.cleared = true;
+    else if (/^[cl-]{2}$/.test(sisi) && sisi !== '--') x.clearedSide = sisi;
   },
   debt(d) { const o = obj(d); return copyIds({id: cleanId(o.id), created: cleanNum(o.created),
   kind: pick(o.kind, 'utang', 'piutang'), party: cleanStr(o.party, 120), ref: cleanStr(o.ref, 40),
@@ -423,7 +431,7 @@ function migrate() {
     const d = defaultState();
     state.accounts = d.accounts; state.categories = d.categories;
   }
-  state.version = DATA_VERSION;
+  state.version = DLG.versi(state);
   fillLr(state);
   ensureCats(state);
   fixTitipan(state);
@@ -776,7 +784,7 @@ function mergeStates(A, L) {
 }
 const auditKey = a => [a.ts, a.id, a.act, a.info].join('|');
 
-function clearLocalStore() { localStorage.removeItem(KEY); localStorage.removeItem(KEY + '-meta'); }
+function clearLocalStore() { localStorage.removeItem(KEY); localStorage.removeItem(KEY + '-meta'); REMOTE.dropV5(KEY); }
 function finishLocalMerge() {
   localMergePending = false;
   clearLocalStore();
@@ -804,7 +812,7 @@ Object.assign(MERGE, {
   },
   apply(L, localVault) {
     const {merged, stats} = mergeStates(state, L);
-    state = merged; state.version = DATA_VERSION; ensureCats(state);
+    state = merged; ensureCats(state);
     // Data yang tadinya terenkripsi tidak boleh terkirim ke server tanpa enkripsi
     if (localVault && !vault) { vault = localVault; resetIdle(); }
     const added = stats.tx + stats.debts + stats.accounts + stats.categories + stats.items + stats.vendors + stats.employees + stats.trades + stats.payrolls;
@@ -826,6 +834,8 @@ async function mergeLocalData() {
     const L = sanitizeState(got.d);
     fillLr(L);
     if (!hasData(L)) return clearLocalStore();
+    // Ditolak: data tetap di perangkat ini dan ditanyakan lagi saat aplikasi dibuka berikutnya
+    if (DLG.ptrAda(L) && DLG.versi(state) === 5 && !confirm(`Data di perangkat ini berisi invoice perantara. Setelah digabung ke akun, ${DLG.PTR_INFO} Gabungkan sekarang?`)) return;
     MERGE.apply(L, got.localVault);
     await persist();
     await pushNow();
@@ -888,7 +898,7 @@ const REMOTE = {
     const payload = localStorage.getItem(storeKey) || '';
     syncBase = payload ? m.base : null; // tanpa isi, perangkat belum punya dasar apa pun; undefined hanya untuk catatan Versi 67
     REMOTE.sent = m.sent || [];
-    REMOTE.out = {payload, updatedAt: m.updatedAt};
+    REMOTE.out = {payload, updatedAt: m.updatedAt, naik: m.naik};
     REMOTE.mine = m.updatedAt;
   },
   async push() {
@@ -896,8 +906,8 @@ const REMOTE = {
       await saving;
       const {payload, updatedAt} = REMOTE.out;
       if (!REMOTE.sent.includes(updatedAt)) REMOTE.sent = [...REMOTE.sent.slice(-19), updatedAt];
-      if (readMeta().updatedAt === updatedAt) writeMeta({updatedAt, base: syncBase, dirty: true, sent: REMOTE.sent});
-      await Cloud.push(payload, updatedAt, deviceId, syncBase, REMOTE.sent);
+      if (readMeta().updatedAt === updatedAt) writeMeta({updatedAt, base: syncBase, dirty: true, sent: REMOTE.sent, naik: REMOTE.out.naik});
+      await Cloud.push(payload, updatedAt, deviceId, syncBase, REMOTE.sent, REMOTE.out.naik || DLG.versi(state) > 5 ? 2 : 1);
       REMOTE.done(updatedAt);
     } catch (e) {
       if (e?.code === 'conflict') return resolveConflict();
@@ -913,7 +923,8 @@ const REMOTE = {
     syncBase = updatedAt; REMOTE.sent = []; REMOTE.held = REMOTE.denied = false;
     dirty = REMOTE.out.updatedAt !== updatedAt;
     if (!dirty) REMOTE.loose = false;
-    if (readMeta().updatedAt === updatedAt) writeMeta({updatedAt, base: updatedAt, dirty: false});
+    const meta = readMeta();
+    if (meta.updatedAt === updatedAt) writeMeta({updatedAt, base: updatedAt, dirty: false, naik: meta.naik});
     REMOTE.drop(updatedAt);
     if (told && state) renderAccount();
   },
@@ -953,7 +964,7 @@ const REMOTE = {
   // Memakai versi server; false bila penyimpanan perangkat menolak (isi lama tetap utuh)
   accept({r, d}) {
     if (!REMOTE.guard(r.updatedAt)) return false;
-    try { localStorage.setItem(storeKey, r.payload); } catch { return false; }
+    if (!REMOTE.lega(() => REMOTE.muat(storeKey, r.payload))) return false;
     syncBase = REMOTE.mine = r.updatedAt; dirty = REMOTE.held = REMOTE.denied = REMOTE.loose = false; REMOTE.sent = [];
     REMOTE.out = {payload: r.payload, updatedAt: r.updatedAt};
     writeMeta({updatedAt: r.updatedAt, base: r.updatedAt, dirty: false});
@@ -986,7 +997,7 @@ const REMOTE = {
     const same = conflictKeys().find(k => k.endsWith('-' + stamp));
     if (!same && conflictKeys().length >= max) return '';
     const key = `${storeKey}-konflik-${Date.now()}-${n}-${stamp}`;
-    try { localStorage.setItem(key, payload); } catch { return ''; }
+    if (!REMOTE.lega(() => REMOTE.muat(key, payload))) return '';
     if (same && same !== key) localStorage.removeItem(same);
     return key;
   },
@@ -1005,11 +1016,11 @@ const REMOTE = {
     return safe;
   },
   // Menyimpan isi tab ini di perangkat. Bila gagal, catatan lama dikembalikan supaya cocok dengan isi lama yang masih ada
-  store(payload, updatedAt) {
+  store(payload, updatedAt, naik) {
     const old = localStorage.getItem(metaKey());
     try {
       if (!REMOTE.guard()) return false;
-      writeMeta({updatedAt, base: syncBase, dirty: true, sent: REMOTE.sent});
+      writeMeta({updatedAt, base: syncBase, dirty: true, sent: REMOTE.sent, naik});
       localStorage.setItem(storeKey, payload);
       REMOTE.mine = updatedAt;
       return true;
@@ -1018,10 +1029,28 @@ const REMOTE = {
       return false;
     }
   },
+  // Isi perangkat tepat sebelum tanda Cocok per rekening atau harga beli perantara pertama kali dipakai (data versi 6): disimpan satu kali, bisa diunduh di Atur
+  v5: (own = storeKey) => Object.keys(localStorage).filter(k => k.startsWith(own + '-v5-')),
+  dropV5: own => REMOTE.v5(own).forEach(k => localStorage.removeItem(k)),
+  muat(key, isi) { try { localStorage.setItem(key, isi); return true; } catch { return false; } },
+  // Penyimpanan penuh: cadangan itu dilepas dulu, karena isian terbaru dan salinan bentrok lebih penting
+  lega(tulis) {
+    if (tulis()) return true;
+    const cadangan = REMOTE.v5().map(k => [k, localStorage.getItem(k)]);
+    if (!cadangan.length) return false;
+    REMOTE.dropV5();
+    if (tulis()) { toast('Penyimpanan perangkat penuh, jadi cadangan otomatis sebelum format data baru dihapus. Unduh backup di Atur'); return true; }
+    cadangan.forEach(([k, v]) => REMOTE.muat(k, v)); // tidak menolong: jangan hilang sia-sia
+    return false;
+  },
+  keepV5(lama) {
+    if (!lama || REMOTE.v5().length) return;
+    try { localStorage.setItem(`${storeKey}-v5-${Date.now()}`, lama); } catch { /* tidak muat: pesannya di DLG.reconTulis */ }
+  },
   // Kata sandi terpasang: salinan yang masih polos ikut dienkripsi; false bila ada yang gagal
   async sealCopies() {
     const v = vault; let ok = true;
-    for (const k of conflictKeys()) {
+    for (const k of [...conflictKeys(), ...REMOTE.v5()]) {
       try {
         const raw = localStorage.getItem(k);
         if (!raw || isEnvelope(JSON.parse(raw))) continue;
@@ -1068,13 +1097,16 @@ async function applyRemote(meta) {
 function persist() {
   if (company) return companyPersist();
   if (!state) return saving; // layar terkunci saat pekerjaan ini berjalan: tidak ada yang boleh ditimpa
+  const naik = DLG.versi(state) > 5, baru = naik && state.version === 5;
+  state.version = DLG.versi(state);
   const json = JSON.stringify(state), v = vault;
   saving = saving.then(async () => {
     const payload = v ? JSON.stringify(await seal(v, json)) : json, old = REMOTE.out?.updatedAt;
     // Cap selalu naik walau jam perangkat mundur, dan tidak pernah sama dengan cap tab atau perangkat lain
     const updatedAt = Math.max(Date.now(), (+readMeta().updatedAt || 0) + 1, (+syncBase || 0) + 1) + Math.random();
-    const stored = REMOTE.store(payload, updatedAt);
-    REMOTE.out = {payload, updatedAt};
+    const lama = baru && localStorage.getItem(storeKey), stored = REMOTE.lega(() => REMOTE.store(payload, updatedAt, naik || undefined));
+    REMOTE.out = {payload, updatedAt, naik};
+    if (stored) REMOTE.keepV5(lama);
     REMOTE.loose = !stored;
     if (stored) REMOTE.drop(old); else REMOTE.badge();
     if (!stored) toast('Gagal menyimpan di perangkat — segera lakukan backup!');
@@ -1084,7 +1116,7 @@ function persist() {
 }
 function save() { if (!state) return; persist(); renderAll(); }
 function toast(msg) {
-  const t = $('toast'); t.textContent = msg; t.classList.add('show');
+  const t = $('toast'); t.textContent = toast._plus ? `${msg}. ${toast._plus}` : msg; toast._plus = ''; t.classList.add('show');
   clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), 3200);
 }
 
@@ -1155,7 +1187,7 @@ function showLock(env) {
     const copies = conflictKeys();
     if (!confirm(`Hapus SEMUA data keuangan di perangkat ini${cloudUser ? ' dan di server' : ''}${copies.length ? `, termasuk ${copies.length} salinan dari konflik sinkron` : ''}? Data hanya bisa kembali dari file backup.`)) return;
     if (prompt('Ketik HAPUS untuk konfirmasi') !== 'HAPUS') return;
-    [storeKey, metaKey(), storeKey + '-tanda', ...copies].forEach(k => localStorage.removeItem(k)); setLockInfo({fails: 0, until: 0});
+    [storeKey, metaKey(), storeKey + '-tanda', ...copies, ...REMOTE.v5()].forEach(k => localStorage.removeItem(k)); setLockInfo({fails: 0, until: 0});
     // Di mode akun, salinan di server juga dihapus agar tidak terunduh lagi
     (cloudUser ? Cloud.wipe().catch(() => {}) : Promise.resolve()).then(() => location.reload());
   };
@@ -1199,10 +1231,10 @@ function markActive(force) {
   try { localStorage.setItem(ACTIVE_KEY, String(now)); } catch { /* penyimpanan peramban tidak tersedia (mode privat/kuota penuh): lanjut tanpa menyimpan */ }
 }
 // Salinan dan penanda yang tertinggal di perangkat: ikut dihapus saat keluar agar perangkat bersama tidak menyimpan jejak akun
-const companyCopies = () => Object.keys(localStorage).filter(k => [':co:', ':co-of:', ':uname:'].some(p => k.startsWith(KEY + p)));
+const companyCopies = () => Object.keys(localStorage).filter(k => [':co:', ':co-of:', ':co-tahan:', ':uname:'].some(p => k.startsWith(KEY + p)));
 // Salinan bentrok tidak ikut dihapus: pengguna belum tentu sudah melihatnya, dan isinya tidak ada di server
 function leaveDevice() {
-  [storeKey, metaKey(), storeKey + '-tanda', LAST_UID_KEY, ACTIVE_KEY, ...companyCopies()].forEach(k => localStorage.removeItem(k));
+  [storeKey, metaKey(), storeKey + '-tanda', LAST_UID_KEY, ACTIVE_KEY, ...REMOTE.v5(), ...companyCopies()].forEach(k => localStorage.removeItem(k));
   try { sessionStorage.setItem(IDLE_NOTE_KEY, '1'); } catch { /* penyimpanan peramban tidak tersedia (mode privat/kuota penuh): lanjut tanpa menyimpan */ }
   location.reload();
 }
@@ -1372,6 +1404,7 @@ function journalSaleReturn(add, r, o, rcost) {
   if (!r.wapu) add(r.date, r.ref, 'PPN retur ' + o.ref, ACC_PPN, rev, r.ppn, 'retur');
   add(r.date, r.ref, 'PPh retur ' + o.ref, rev, ACC_KREDIT_PPH, r.pph, 'retur');
   add(r.date, r.ref, 'Harga pokok retur ' + o.ref, ACC_PERSEDIAAN, ACC_HPP, rcost.get(r.id) || 0, 'retur');
+  add(r.date, r.ref, 'Titipan pemasok retur ' + o.ref, DLG.ptrAcc, rev, DLG.ptrBack(r, o), 'retur');
 }
 // Retur beli: persediaan keluar, kas/utang kembali, PPN dan PPh dibalik; selisih nilai masuk HPP
 function journalBuyReturn(add, r, o, rsvc, rdiff) {
@@ -1413,6 +1446,7 @@ function buildJournal() {
       const rev = catAcc(tradeCat(t)?.id);
       if (!t.wapu) add(t.date, t.ref, 'PPN keluaran ' + t.ref, rev, ACC_PPN, t.ppn, 'pajak');
       add(t.date, t.ref, 'PPh dipotong pembeli ' + t.ref, ACC_KREDIT_PPH, rev, t.pph, 'pajak');
+      add(t.date, t.ref, 'Titipan untuk pemasok ' + t.ref, rev, DLG.ptrAcc, DLG.ptrCost(t), 'titipan');
     } else {
       if (t.wapu) add(t.date, t.ref, 'PPN dipungut (WAPU) ' + t.ref, ACC_PERSEDIAAN, ACC_PPN_WAPU, t.ppn, 'pajak');
       add(t.date, t.ref, 'PPh dipotong/dipungut ' + t.ref, ACC_PERSEDIAAN, ACC_PPH_POT, t.pph, 'pajak');
@@ -1465,13 +1499,14 @@ function lrPut(m, key, kind, ref, v) {
 const lrAcc = (m, acc, v) => lrPut(m, accKey(acc), 'a', acc, v);
 const lrCat = (m, id, v) => lrPut(m, id, 'c', id, v);
 // Basis kas: transaksi kas, jual/beli, retur, lalu penyesuaian stok dan penggajian (urutan sama agar urutan baris tetap)
-function lrCashTx(ins, outs, from, to) {
-  for (const t of state.tx) if (inRange(t.date, from, to) && inLR(t) && !t.payrollId && !t.returnId) lrCat(t.type === 'in' ? ins : outs, t.categoryId, t.amount);
+function lrCashTx(ins, outs, from, to, ptr) {
+  for (const t of state.tx) if (inRange(t.date, from, to) && inLR(t) && !t.payrollId && !t.returnId && !ptr.has(t.tradeId || t.debtId)) lrCat(t.type === 'in' ? ins : outs, t.categoryId, t.amount);
 }
 function lrCashTrades(ins, outs, from, to) {
   for (const t of state.trades) if (inRange(t.date, from, to)) {
     if (t.kind === 'purchase') { lrAcc(outs, ACC_BEBAN_JASA, M().stock.svc.get(t.id) || 0); continue; }
     lrAcc(outs, ACC_HPP, M().stock.cogs.get(t.id) || 0);
+    if (DLG.ptrCost(t)) continue; // perantara: DLG.ptrCash
     const c = tradeCat(t);
     lrCat(ins, c?.id, t.pph - (t.wapu ? 0 : t.ppn));
   }
@@ -1480,7 +1515,8 @@ function lrCashReturns(ins, outs, from, to) {
   const st = M().stock;
   for (const r of state.returns) if (inRange(r.date, from, to)) {
     const o = state.trades.find(t => t.id === r.origId), c = o && tradeCat(o);
-    if (r.kind === 'sale') { lrCat(ins, c?.id, -r.dpp); lrAcc(outs, ACC_HPP, -(st.rcost.get(r.id) || 0)); }
+    if (DLG.ptrCost(o)) continue;
+    if (r.kind === 'sale') { lrCat(ins, c?.id, (r.settle === 'debt' ? retPay(r) : 0) - r.dpp); lrAcc(outs, ACC_HPP, -(st.rcost.get(r.id) || 0)); }
     else { lrAcc(outs, ACC_BEBAN_JASA, -(st.rsvc.get(r.id) || 0)); lrAcc(outs, ACC_HPP, st.rdiff.get(r.id) || 0); }
   }
 }
@@ -1507,7 +1543,7 @@ function lrAccrual(ins, outs, from, to) {
 // Laba rugi periode: akrual (dari jurnal) atau kas (dari transaksi), sesuai pengaturan
 function lrData(from, to) {
   const ins = new Map(), outs = new Map();
-  if (state.company.basis === 'kas') { lrCashTx(ins, outs, from, to); lrCashTrades(ins, outs, from, to); lrCashReturns(ins, outs, from, to); lrCashOther(outs, from, to); }
+  if (state.company.basis === 'kas') { lrCashTx(ins, outs, from, to, DLG.ptrLinks()); DLG.ptrCash(ins, from, to); lrCashTrades(ins, outs, from, to); lrCashReturns(ins, outs, from, to); lrCashOther(outs, from, to); }
   else lrAccrual(ins, outs, from, to);
   const list = m => [...m.values()].filter(r => r.v).sort((a, b) => a.label.localeCompare(b.label));
   const hpp = outs.get(accKey(ACC_HPP))?.v || 0;
@@ -1554,6 +1590,7 @@ function showView(view) {
 }
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => {
   showView(b.dataset.view);
+  DLG.reconMulai();
   renderView(currentView);
   rememberView();
   window.scrollTo(0, 0);
@@ -1809,7 +1846,7 @@ const TXF = {
   store(data) {
     if (editing) {
       const before = txSummary(editing);
-      Object.assign(editing, data);
+      DLG.txUbah(editing, data);
       log('ubah', 'transaksi', editing.id, `${before} ⇒ ${txSummary(editing)}`);
     } else {
       const t = {id: uid(), created: Date.now(), ...data};
@@ -1920,7 +1957,7 @@ $('btnDeleteTx').onclick = () => {
   if (!editing || isLocked(editing.date) || editing.tradeId || editing.payrollId || editing.returnId || editing.kasbonId) return toast(lockMsg());
   const reason = askReason('menghapus transaksi'); if (!reason) return;
   log('hapus', 'transaksi', editing.id, `${txSummary(editing)} · alasan: ${reason}`);
-  state.tx = state.tx.filter(t => t !== editing);
+  DLG.txHapus(t => t === editing);
   $('txDialog').close(); save(); toast('Transaksi dihapus (tercatat di jejak audit)');
 };
 $('txForm').onsubmit = e => {
@@ -2032,6 +2069,145 @@ moneyInput($('dAmount'));
 
 // Bagian dialog (piutang/utang, jual/beli, karyawan, akun, laporan): fungsi kecil per bagian, urutan pengisian tetap
 const DLG = {
+  // Invoice perantara (P-0368): tagihan tetap harga jual, `t.cost` = harga beli yang diteruskan ke pemasok (titipan 2-110), pendapatan = sisanya
+  ptrAcc: {code: TITIPAN.code, name: TITIPAN.in},
+  ptrCost: t => (t?.kind === 'sale' && t.cost ? Math.min(t.cost, tradeTotal(t)) : 0),
+  ptrNet: t => tradeTotal(t) - DLG.ptrCost(t),
+  // Titipan yang dibalik tiap retur: dihitung kumulatif, dan retur yang menghabiskan barang mengambil sisanya, supaya 2-110 berakhir tepat nol
+  ptrBacks(t) {
+    const cost = DLG.ptrCost(t), total = tradeTotal(t), out = new Map(), qty = t.lines.map(() => 0);
+    let dpp = 0, done = 0;
+    for (const r of retOf(t).sort((a, b) => a.date.localeCompare(b.date) || a.created - b.created)) {
+      dpp += r.dpp; r.lines.forEach(l => { qty[l.idx] += l.qty; });
+      const now = t.lines.every((l, i) => qty[i] >= l.qty - 1e-9) ? cost : Math.min(cost, Math.round(cost * dpp / total));
+      out.set(r.id, now - done); done = now;
+    }
+    return out;
+  },
+  ptrBack: (r, o) => (DLG.ptrCost(o) ? DLG.ptrBacks(o).get(r.id) || 0 : 0),
+  ptrRetNet: r => r.dpp - DLG.ptrBack(r, state.trades.find(t => t.id === r.origId)),
+  // Basis kas: uang pelanggan menutup titipan dulu, baru komisi. Pendapatan yang sudah diterima s.d. tanggal itu
+  ptrIncome(t, upTo) {
+    const sampai = x => !upTo || x.date <= upTo, sum = (list, f) => list.filter(sampai).reduce((s, x) => s + f(x), 0), d = tradeDebt(t), rets = retOf(t), back = DLG.ptrBacks(t);
+    const masuk = d ? sum(M().byDebt.get(d.id)?.tx || [], x => x.amount) : sum([t], tradePay);
+    return Math.max(0, masuk - sum(rets, r => (r.settle === 'cash' ? retPay(r) : 0)) - DLG.ptrCost(t) + sum(rets, r => back.get(r.id)));
+  },
+  ptrCash(ins, from, to) {
+    for (const t of state.trades) if (DLG.ptrCost(t)) lrCat(ins, tradeCat(t)?.id, DLG.ptrIncome(t, to) - (from ? DLG.ptrIncome(t, DLG.dayBefore(from)) : 0));
+  },
+  // Transaksi kas/tagihan milik invoice perantara: pendapatannya dihitung ptrCash, bukan dari kategorinya
+  ptrLinks() {
+    const ids = new Set(state.trades.filter(DLG.ptrCost).map(t => t.id));
+    if (ids.size) state.debts.forEach(d => { if (ids.has(d.tradeId)) ids.add(d.id); });
+    return ids;
+  },
+  // Invoice yang sudah ada pelunasannya: hanya harga beli yang boleh diisi atau dikoreksi, selama tidak ada periode tertutup atau retur yang terkena
+  costOnly(t) {
+    const d = t?.kind === 'sale' && tradeDebt(t);
+    return !!d && !company && paidOf(d) > 0 && !retOf(t).length && !isLocked(t.date) && !debtTx(d).some(x => isLocked(x.date)) && DLG.allSvc(t);
+  },
+  costSave(e) {
+    const t = editingTrade, cost = DLG.tradeInvoice().cost, d = {...t, cost}, err = DLG.costFormError(d);
+    if (err) { e.preventDefault(); return toast(err); }
+    if (DLG.ptrTanya(e, d) || (t.cost || 0) === (cost || 0)) return;
+    const before = tradeSummary(t);
+    if (cost) t.cost = cost; else delete t.cost;
+    log('ubah', 'jual beli', t.id, `${before} ⇒ ${tradeSummary(t)}`);
+    save(); toast('Harga beli tersimpan · ' + t.ref);
+  },
+  costFormError(d) {
+    if (d.kind !== 'sale') return '';
+    if ($('tPtr').checked) return DLG.costError(d);
+    return DLG.costWarn(d) && !confirm(DLG.costWarn(d) + ' Simpan sebagai jasa sendiri?') ? (company ? DLG.PTR_TIM : 'Belum disimpan. Centang Perantara lalu isi harga belinya.') : '';
+  },
+  // Bagan akun GMJ: jasa di 4-101/4-104 biasanya perantara
+  costWarn(d) {
+    const kode = tradeCat(d)?.code;
+    return !d.cost && DLG.allSvc(d) && ['4-101', '4-104'].includes(kode) ? `Tanpa harga beli, seluruh ${rp(tradeTotal(d))} dicatat sebagai pendapatan ${kode} dan menjadi dasar PPh final.` : '';
+  },
+  // Data perusahaan dikirim per kelompok tanpa nomor versi: versi lama tidak akan menolak dan bisa membuang harga belinya
+  PTR_TIM: 'Harga beli perantara belum didukung di mode perusahaan, karena anggota dengan versi lama bisa menghapusnya tanpa sengaja. Bila uangnya sudah diterima, catat lewat Transaksi > + Perantara, tanpa invoice Jual/Beli untuk penjualan yang sama',
+  PTR_INFO: 'perangkat yang masih memakai versi lama akan menolak membuka data ini sampai aplikasinya diperbarui. Data di sana tidak dihapus.',
+  ptrAda: s => !!s.trades?.some(t => t.cost),
+  ptrSalin: d => (DLG.ptrAda(d) ? 'Data pribadi Anda berisi invoice perantara, jadi belum disalin ke perusahaan. ' + DLG.PTR_TIM + '. Data pribadi Anda tidak berubah.' : ''),
+  PTR_V: 70, // versi pertama yang mengenal harga beli perantara; versi sebelumnya menolak membuka data ini
+  // Invoice perantara pertama menaikkan versi data: perangkat lama menolak membuka sampai diperbarui. Diperlihatkan dulu, sekali per akun
+  ptrPerlu: d => !!d.cost && (!!cloudUser || offlineAccount) && DLG.versi(state) === 5 && DLG.ptrOk !== storeKey,
+  ptrTanya(e, d) {
+    if (!DLG.ptrPerlu(d)) return false;
+    e.preventDefault();
+    if (!DLG.ptrBusy) DLG.ptrBusy = DLG.ptrAsk().then(ya => { DLG.ptrBusy = null; if (ya) $('tradeForm').requestSubmit($('btnSaveTrade')); });
+    else toast('Masih memeriksa perangkat lain. Tekan Simpan lagi sebentar lagi.');
+    return true;
+  },
+  async ptrAsk() {
+    const key = storeKey, tutup = new AbortController(); // dialog ditutup atau diganti selagi menunggu = batal
+    $('tradeDialog').addEventListener('close', () => tutup.abort(), {once: true, signal: tutup.signal});
+    toast('Memeriksa perangkat lain…');
+    let daftar = 'Daftar perangkat belum bisa dibaca (perlu internet).';
+    try {
+      const rows = DLG.devRows(await Cloud.devices()).filter(r => !r.gone && !r.own), lama = rows.filter(r => !r.fresh || r.old || +r.v < DLG.PTR_V);
+      daftar = lama.length ? 'Perangkat yang belum terbukti memakai versi baru:\n' + lama.map(r => `- ${r.v ? DLG.devName(r.n) : 'Perangkat tidak dikenal'}, kode ${r.k}: ${DLG.devState(r)[1]}`).join('\n') : 'Semua perangkat lain yang dikenal sudah memakai versi baru.';
+    } catch { /* daftar tidak terbaca: kalimat bawaan di atas */ }
+    if (storeKey !== key || !state || tutup.signal.aborted) return false;
+    tutup.abort();
+    if (!confirm(`Ini invoice perantara pertama. Setelah disimpan, ${DLG.PTR_INFO}\n\n${daftar}\n\nSebaiknya perbarui dan sinkronkan semua perangkat dulu, supaya tidak ada isian yang tertinggal di sana.\n\nLanjut simpan?`)) return false;
+    DLG.ptrOk = key;
+    return true;
+  },
+  allSvc: d => d.lines.length > 0 && d.lines.every(l => itemOf(l.itemId)?.kind === 'jasa'),
+  // Pesan galat isian perantara, atau '' bila sah
+  costError(d) {
+    if (company) return DLG.PTR_TIM;
+    if (!(d.cost > 0)) return 'Isi harga beli yang diteruskan ke pemasok, atau lepas centang Perantara';
+    if (!DLG.allSvc(d)) return 'Perantara hanya untuk jasa. Buat invoice terpisah untuk barang dari stok';
+    if ((d.ppn > 0 || d.pph > 0) && state.company.basis === 'kas') return 'Perantara dengan PPN atau potongan PPh belum didukung. Bila disimpan tanpa centang Perantara, pendapatan dan PPh final di basis kas dihitung dari harga jual penuh; jurnal koreksi tidak mengubahnya';
+    if (d.ppn > 0 || d.pph > 0) return 'Perantara dengan PPN atau potongan PPh belum didukung. Simpan tanpa centang Perantara, lalu koreksi lewat ERP > Jurnal: debit akun pendapatannya, kredit 2-110, sebesar harga beli';
+    if (d.cost > tradeTotal(d)) return 'Harga beli lebih besar dari harga jual; catat selisihnya sebagai beban lewat transaksi biasa';
+    return '';
+  },
+  // Daftar periksa (hanya membaca): penjualan jasa menurut tanggal invoice. Harga beli yang belum diisi tidak ditebak
+  ptrRows(from, to) {
+    const tarif = (+state.company.pphRate || 0) / 100, {last} = pphEligibility();
+    return sorted(state.trades.filter(t => t.kind === 'sale' && inRange(t.date, from, to) && DLG.allSvc(t))).reverse().map(t => {
+      const sell = tradeTotal(t), cost = t.cost || null, rate = last && +t.date.slice(0, 4) > last ? 0 : tarif, full = Math.floor(sell * rate), fee = cost && Math.floor(DLG.ptrNet(t) * rate);
+      return {ym: t.date.slice(0, 7), ref: t.ref, party: partyOf(t), sell, cost, full, fee, diff: cost && full - fee};
+    });
+  },
+  // Versi 6 hanya untuk data bertanda per rekening; selain itu tetap 5 supaya versi lama aplikasi masih bisa membukanya
+  versi: s => s?.tx.some(t => t.clearedSide) || s?.trades?.some(t => t.cost) ? DATA_VERSION : 5,
+  // Tanda Cocok transaksi `t` di rekening `acc`: 'c', 'l' (tanda lama mutasi, dulu satu untuk kedua rekening), atau ''. Satu-satunya pembaca
+  reconSisi(t, acc) {
+    if (t.type !== 'transfer') return t.cleared ? 'c' : '';
+    return (t.cleared ? 'll' : t.clearedSide || '--')[t.accountId === acc ? 0 : 1].replace('-', '');
+  },
+  // Satu-satunya penulis; sisi rekening lain pada mutasi tidak berubah
+  reconSetel(t, acc, v) {
+    const sisi = [t.accountId, t.toAccountId].map(a => (a === acc ? v : DLG.reconSisi(t, a)) || '-').join('');
+    delete t.cleared; delete t.clearedSide;
+    if (t.type !== 'transfer') { if (v) t.cleared = true; } else if (sisi !== '--') t.clearedSide = sisi;
+  },
+  // Rekening tempat transaksi ini bertanda Cocok
+  reconAkun: t => (t.type === 'transfer' ? [t.accountId, t.toAccountId] : [t.accountId]).filter(a => DLG.reconSisi(t, a)),
+  // Jejak audit dan pemberitahuan (ikut toast berikutnya) untuk tanda yang gugur
+  reconGugur(t, akun, sebab, lanjut) {
+    if (!akun.length) return;
+    log('ubah', 'rekonsiliasi', t.id, `Tanda Cocok gugur di ${akun.map(accName).join(' dan ')} karena ${sebab} · ${txSummary(t)}`);
+    toast._plus = lanjut;
+  },
+  // Mengubah transaksi kas. Tanda Cocok gugur bila yang dibandingkan dengan rekening koran berubah; pada mutasi hanya di rekening yang berubah
+  txUbah(t, data) {
+    const beda = k => k in data && (data[k] || null) !== (t[k] || null), semua = ['type', 'date', 'amount'].some(beda) || (t.type !== 'transfer' && beda('toAccountId'));
+    const gugur = DLG.reconAkun(t).filter(a => semua || beda(a === t.accountId ? 'accountId' : 'toAccountId'));
+    gugur.forEach(a => DLG.reconSetel(t, a, ''));
+    Object.assign(t, data);
+    DLG.reconGugur(t, gugur, 'transaksi diubah', 'Tanda Cocok di Rekonsiliasi dilepas; cocokkan lagi dengan rekening koran.');
+  },
+  // Menghapus transaksi kas; tanda Cocok yang ikut hilang dicatat
+  txHapus(kena) {
+    state.tx.filter(kena).forEach(t => DLG.reconGugur(t, DLG.reconAkun(t), 'transaksi dihapus', 'Transaksi ini sudah bertanda Cocok; periksa lagi Rekonsiliasi.'));
+    state.tx = state.tx.filter(t => !kena(t));
+  },
   debtFields(d) {
     $('dParty').value = d.party || '';
     $('dRef').value = d.ref || '';
@@ -2439,6 +2615,8 @@ function renderSettings() {
     : el('div', {class: 'notice'}, 'Belum ada periode yang ditutup.'));
   if (document.activeElement !== $('lockDate')) $('lockDate').value = state.lockedUntil || lastDayOf(addMonths(today().slice(0, 7), -1));
   $('auditCount').textContent = `${state.audit.length.toLocaleString('id-ID')} catatan di jejak audit.`;
+  $('v5Box').replaceChildren(...(REMOTE.v5().length ? [el('div', {class: 'notice'}, 'Cadangan otomatis sebelum data memakai format baru (bisa dibuka lewat Pulihkan): ',
+    el('button', {class: 'btn sm', 'data-act': 'dlV5'}, 'Unduh cadangan'), ' ', el('button', {class: 'btn sm danger', 'data-act': 'delV5'}, 'Hapus cadangan'))] : []));
   renderSecurity();
   renderAccount();
 }
@@ -2715,6 +2893,8 @@ const ACTIONS = {
   goAccount: () => { goView('pengaturan'); $('accountBox').scrollIntoView({block: 'center'}); },
   dlConflict: ts => { const raw = localStorage.getItem(`${storeKey}-konflik-${ts}`); if (raw) download(raw, `salinan-konflik-${ts}.json`, 'application/json'); },
   clearConflicts: () => { if (confirm('Hapus semua salinan konflik di perangkat ini?')) { conflictKeys().forEach(k => localStorage.removeItem(k)); renderAll(); return pushNow(); } },
+  dlV5: () => { const raw = localStorage.getItem(REMOTE.v5()[0]); if (raw) download(raw, 'backup-sebelum-format-baru.json', 'application/json'); },
+  delV5: () => { if (confirm('Hapus cadangan sebelum format data baru dari perangkat ini?')) { REMOTE.dropV5(); renderAll(); } },
   devRefresh: () => REMOTE.devLoad(),
   devHide: k => {
     const r = DLG.devRows(REMOTE.devs).find(x => x.k === k);
@@ -2726,10 +2906,10 @@ const ACTIONS = {
     if (!confirm('Keluar dari akun? Salinan data di perangkat ini dihapus; data tetap aman di server dan muncul lagi saat Anda masuk.')) return;
     if (dirty) await pushNow();
     const own = KEY + ':' + cloudUser.uid, ownUnsent = localStorage.getItem(own) && JSON.parse(localStorage.getItem(own + '-meta'))?.dirty !== false;
-    const unsent = dirty || !REMOTE.guard() || (company && (ownUnsent || !await Cloud.flush()));
+    const unsent = dirty || !REMOTE.guard() || (company && ownUnsent) || !await Cloud.flush();
     if (unsent && !confirm('Ada perubahan yang BELUM tersimpan ke server (offline?). Tetap keluar dan buang perubahan itu?')) return;
     // Di mode perusahaan, data pribadi akun ini masih ada di perangkat dan ikut dihapus
-    const mine = Object.keys(localStorage).filter(k => k === own || k === own + '-meta' || k === own + '-tanda' || k.startsWith(own + '-konflik-'));
+    const mine = Object.keys(localStorage).filter(k => k === own || k === own + '-meta' || k === own + '-tanda' || k.startsWith(own + '-konflik-') || k.startsWith(own + '-v5-'));
     const copies = mine.filter(k => k.includes('-konflik-')).length;
     if (copies && !confirm(`Ada ${copies} salinan dari konflik sinkron yang hanya ada di perangkat ini. Keluar akan menghapusnya. Unduh dulu di Atur → Akun bila masih diperlukan. Tetap keluar?`)) return;
     await Cloud.signOut().catch(() => {});
@@ -2739,11 +2919,12 @@ const ACTIONS = {
   // Hak penghapusan data pribadi (UU 27/2022 tentang Pelindungan Data Pribadi)
   deleteAccount: async () => {
     if (company) return toast(company.role === 'owner' ? 'Akun pimpinan tidak bisa dihapus selama perusahaan masih aktif.' : 'Keluar dari perusahaan dulu sebelum menghapus akun.');
+    if (!await DLG.coBebas('Akun ini masih terhubung ke perusahaan bersama, jadi belum bisa dihapus. Anggota: buka perusahaannya, lalu pilih Keluar dari perusahaan. Pimpinan: akun belum bisa dihapus, juga bila perusahaannya masih kosong.')) return;
     if (!confirm('Hapus akun beserta SELURUH data keuangan di server? Tindakan ini tidak bisa dibatalkan. Unduh backup lebih dulu bila masih diperlukan (dokumen pembukuan wajib disimpan 10 tahun).')) return;
     if (prompt(`Ketik username Anda (${cloudInfo.username}) untuk konfirmasi`) !== cloudInfo.username) return toast('Konfirmasi tidak cocok');
     try {
       await Cloud.deleteAccount(cloudInfo.username);
-      [storeKey, metaKey(), storeKey + '-tanda', LAST_UID_KEY, ACTIVE_KEY, ...conflictKeys(), ...companyCopies()].forEach(k => localStorage.removeItem(k));
+      [storeKey, metaKey(), storeKey + '-tanda', LAST_UID_KEY, ACTIVE_KEY, ...conflictKeys(), ...REMOTE.v5(), ...companyCopies()].forEach(k => localStorage.removeItem(k));
       alert('Akun dan data di server sudah dihapus.');
       location.reload();
     } catch (e) {
@@ -2818,10 +2999,13 @@ $('fileRestore').onchange = async e => {
     const d = opened.d;
     if (+d?.version > DATA_VERSION) return toast('Backup ini dari versi aplikasi yang lebih baru. Muat ulang aplikasi dulu.');
     const clean = sanitizeState(d);
-    if (!confirm(`Pulihkan ${clean.tx.length} transaksi dan ${clean.debts.length} piutang/utang dari file? Data saat ini akan diganti.`)) return;
+    const ptr = DLG.ptrAda(clean);
+    if (ptr && company) return toast(DLG.PTR_TIM);
+    if (!confirm(`Pulihkan ${clean.tx.length} transaksi dan ${clean.debts.length} piutang/utang dari file? Data saat ini akan diganti.` + (ptr && cloudUser && DLG.versi(state) === 5 ? ` File ini berisi invoice perantara: ${DLG.PTR_INFO}` : ''))) return;
     clean.security = state.security; // pengaturan keamanan perangkat ini tetap
-    const prevAudit = state.audit;
+    const prevAudit = state.audit, versi = state.version;
     state = clean; migrate();
+    state.version = versi; // persist() mencadangkan dulu bila file ini menaikkan data ke versi 6
     // Jejak audit lama tetap dipertahankan dan peristiwa pemulihan ikut dicatat
     const seen = new Set(state.audit.map(a => a.ts + a.id + a.act));
     prevAudit.forEach(a => { if (!seen.has(a.ts + a.id + a.act)) state.audit.push(a); });
@@ -2837,6 +3021,7 @@ $('btnWipe').onclick = () => {
   const sec = state.security, n = state.tx.length;
   state = defaultState(); state.security = sec;
   log('hapus', 'data', '', `Semua data dihapus (${n} transaksi)`);
+  REMOTE.dropV5();
   save(); toast('Semua data dihapus');
 };
 
@@ -2902,7 +3087,7 @@ function taxCalc(d) {
   return {ppn, wapu, pph: pphParts.reduce((s, x) => s + x.amt, 0), pphParts, ppnCredit: buy && T.pkp};
 }
 const partyOf = t => t.kind === 'purchase' ? vendorOf(t.vendorId)?.name || t.party || '—' : t.party || 'Umum';
-const tradeSummary = t => `${t.ref} · ${t.date} · ${t.kind === 'sale' ? 'Penjualan' : 'Pembelian'} · ${partyOf(t)} · ${rp(tradeTotal(t))} · ${t.pay === 'cash' ? 'tunai' : 'kredit'}`;
+const tradeSummary = t => `${t.ref} · ${t.date} · ${t.kind === 'sale' ? 'Penjualan' : 'Pembelian'} · ${partyOf(t)} · ${rp(tradeTotal(t))} · ${t.pay === 'cash' ? 'tunai' : 'kredit'}${t.cost ? ' · harga beli ' + rp(t.cost) : ''}`;
 function nextCode(prefix, date, used) {
   const p = `${prefix}-${date.slice(2, 4)}${date.slice(5, 7)}-`;
   let max = 0;
@@ -2999,7 +3184,7 @@ function tradeCardRows(rev, hpp, sales, inPeriod) {
 }
 const tradeMatch = (t, kind, q) => (!kind || t.kind === kind) && (!q || (t.ref + ' ' + partyOf(t)).toLowerCase().includes(q));
 function tradeListRow(t, cogs) {
-  const total = tradeTotal(t), sale = t.kind === 'sale', c = cogs.get(t.id) || 0;
+  const total = tradeTotal(t), sale = t.kind === 'sale', c = (cogs.get(t.id) || 0) + DLG.ptrCost(t);
   return el('tr', null,
     el('td', {'data-label': 'Tanggal'}, fmtDate(t.date)), el('td', {'data-label': 'No. bukti'}, t.ref),
     el('td', {'data-label': 'Jenis'}, el('span', {class: 'badge ' + (sale ? 'in' : 'out')}, sale ? 'Jual' : 'Beli')),
@@ -3016,7 +3201,7 @@ function renderTrade() {
   const inPeriod = state.trades.filter(t => inRange(t.date, from, to));
   const cogs = M().stock.cogs;
   const sales = inPeriod.filter(t => t.kind === 'sale'), rets = state.returns.filter(r => r.kind === 'sale' && inRange(r.date, from, to));
-  const rev = sales.reduce((s, t) => s + tradeTotal(t), 0) - rets.reduce((s, r) => s + r.dpp, 0);
+  const rev = sales.reduce((s, t) => s + DLG.ptrNet(t), 0) - rets.reduce((s, r) => s + DLG.ptrRetNet(r), 0);
   const hpp = sales.reduce((s, t) => s + (cogs.get(t.id) || 0), 0) - rets.reduce((s, r) => s + (M().stock.rcost.get(r.id) || 0), 0);
   $('tradeCards').replaceChildren(...tradeCardRows(rev, hpp, sales, inPeriod).map(statCardEl));
   if (tradeTab === 'items') return renderItems();
@@ -3192,7 +3377,7 @@ function setTradeKind(k) {
   $('tCustWrap').style.display = k === 'sale' ? '' : 'none';
   $('tVendorWrap').style.display = k === 'sale' ? 'none' : '';
   $('tExtraWrap').style.display = k === 'sale' ? 'none' : '';
-  ['tAddrWrap', 'tCustNpwpWrap', 'tPoWrap', 'tInvWrap'].forEach(id => $(id).style.display = k === 'sale' ? '' : 'none');
+  ['tAddrWrap', 'tCustNpwpWrap', 'tPoWrap', 'tInvWrap', 'tPtrWrap'].forEach(id => $(id).style.display = k === 'sale' ? '' : 'none');
   $('tSaleTax').style.display = k === 'sale' ? 'flex' : 'none';
   $('tAccLabel').textContent = k === 'sale' ? 'Masuk ke akun' : 'Dibayar dari akun';
   if ($('tRef').dataset.auto === '1') refreshTradeRef();
@@ -3230,8 +3415,8 @@ Object.assign(DLG, {
     if (note) x.note = note; else delete x.note;
     return x;
   },
-  INV_KEYS: ['subject', 'qrText', 'sign'],
-  tradeInvoice: () => (tradeKind === 'sale' ? invExtra({subject: $('tSubject').value, qrText: $('tQr').value, sign: $('tSign').checked}) : {}),
+  INV_KEYS: ['subject', 'qrText', 'sign', 'cost'],
+  tradeInvoice: () => (tradeKind === 'sale' ? invExtra({subject: $('tSubject').value, qrText: $('tQr').value, sign: $('tSign').checked, cost: $('tPtr').checked ? parseMoney($('tCost').value) : 0}) : {}),
   tradeTax: () => ({wapuKind: $('tWapuKind').value === 'gov' ? 'gov' : 'other', cut: tradeKind === 'sale' && $('tCut').checked, fpNo: $('tFpNo').value.trim().slice(0, 40), fpDate: $('tFpDate').value,
     poNo: tradeKind === 'sale' ? $('tPo').value.trim().slice(0, 60) : '', custAddr: tradeKind === 'sale' ? $('tCustAddr').value.trim().slice(0, 300) : '', custNpwp: tradeKind === 'sale' ? $('tCustNpwp').value.trim().slice(0, 30) : ''}),
 });
@@ -3247,8 +3432,8 @@ function tradeSummaryBox() {
     el('div', null, `${sale ? 'Diterima' : 'Dibayar ke vendor'}: `, el('b', null, rp(tradePay(d)))),
     !sale && d.pph && !vendorOf(d.vendorId)?.npwp ? el('div', {class: 'out'}, 'Vendor belum punya NPWP di data: tarif pemotongan bisa lebih tinggi, periksa sebelum menyimpan.') : null];
   if (!sale || !DATE_RE.test(d.date)) { $('tSummary').replaceChildren(frag(tax())); return; }
-  const r = stockCalc([...state.trades.filter(t => t !== editingTrade), d]), c = r.cogs.get(d.id) || 0, short = d.lines.filter(l => r.neg.has(l.itemId));
-  $('tSummary').replaceChildren(frag(tax(), 'HPP ', el('b', null, rp(c)), ' · Laba ', el('b', {class: total - c >= 0 ? 'in' : 'out'}, rp(total - c)), total ? ' (' + pct((total - c) / total * 100) + ')' : null,
+  const r = stockCalc([...state.trades.filter(t => t !== editingTrade), d]), c = (r.cogs.get(d.id) || 0) + DLG.ptrCost(d), short = d.lines.filter(l => r.neg.has(l.itemId));
+  $('tSummary').replaceChildren(frag(tax(), d.cost ? 'Diteruskan ke pemasok ' : 'HPP ', el('b', null, rp(c)), d.cost ? ' · Komisi ' : ' · Laba ', el('b', {class: total - c >= 0 ? 'in' : 'out'}, rp(total - c)), total ? ' (' + pct((total - c) / total * 100) + ')' : null,
     short.length ? el('div', {class: 'out'}, 'Stok tidak cukup: ' + short.map(l => itemOf(l.itemId)?.name ?? '').join(', ')) : null));
 }
 // Harga usulan saat barang dipilih: jual = harga jual (diskon pelanggan), beli = HPP rata-rata (atau harga awal bila stok kosong)
@@ -3268,7 +3453,8 @@ $('tLines').addEventListener('input', e => {
   else if (e.target.classList.contains('tl-note')) l.note = e.target.value.slice(0, 300);
   tradeSummaryBox();
 });
-['tDiscount', 'tExtra'].forEach(id => { moneyInput($(id)); $(id).addEventListener('input', tradeSummaryBox); });
+$('tPtr').onchange = () => { $('tCostWrap').style.display = $('tCostNote').style.display = $('tPtr').checked ? '' : 'none'; tradeSummaryBox(); };
+['tDiscount', 'tExtra', 'tCost'].forEach(id => { moneyInput($(id)); $(id).addEventListener('input', tradeSummaryBox); });
 $('tWapu').onchange = () => { $('tCut').checked = $('tWapu').checked && !state.tax.skb; $('tWapuKind').style.display = $('tWapu').checked ? '' : 'none'; tradeSummaryBox(); };
 $('tCut').onchange = tradeSummaryBox;
 $('tDate').onchange = () => { if ($('tRef').dataset.auto === '1') refreshTradeRef(); tradeSummaryBox(); };
@@ -3320,6 +3506,7 @@ Object.assign(DLG, {
     $('tDiscount').value = t.discount ? t.discount.toLocaleString('id-ID') : '';
     $('tExtra').value = t.extra ? t.extra.toLocaleString('id-ID') : '';
     $('tSubject').value = t.subject || ''; $('tQr').value = t.qrText || ''; $('tSign').checked = !!t.sign;
+    $('tPtr').checked = !!t.cost; $('tCost').value = t.cost ? t.cost.toLocaleString('id-ID') : ''; $('tPtr').onchange();
   },
   tradeSource(t) {
     $('custList').replaceChildren(...[...new Set([...state.customers.map(x => x.name), ...state.trades.filter(x => x.kind === 'sale' && x.party).map(x => x.party)])].map(p => el('option', {value: p})));
@@ -3356,12 +3543,14 @@ function openTrade(id, kind) {
   DLG.tradeSource(t);
   DLG.tradeExtras(t);
   setTradeKind(t.kind); setTradePay();
-  const ro = tradeReadOnly(editingTrade);
+  const ro = tradeReadOnly(editingTrade), hargaBeli = DLG.costOnly(editingTrade);
   $('tradeTitle').textContent = editingTrade ? (t.kind === 'sale' ? 'Detail Penjualan' : 'Detail Pembelian') : 'Jual / Beli Baru';
-  $('tradeNote').style.display = ro ? '' : 'none'; $('tradeNote').textContent = ro;
+  $('tradeNote').style.display = ro ? '' : 'none'; $('tradeNote').textContent = ro + (hargaBeli ? ' Harga beli perantara tetap bisa diisi atau dikoreksi.' : '');
   $('tradeForm').querySelectorAll('.bd input, .bd select, .bd textarea, .bd button').forEach(x => x.disabled = !!ro);
+  if (hargaBeli) { $('tPtr').disabled = $('tCost').disabled = false; }
   document.querySelectorAll('#tradeKindSeg button').forEach(b => b.disabled = !!editingTrade);
   DLG.tradeButtons(t, ro);
+  if (hargaBeli) $('btnSaveTrade').style.display = '';
   $('tReturns').replaceChildren(...DLG.tradeReturns(t));
   $('tradeDialog').showModal();
 }
@@ -3376,11 +3565,11 @@ function postTrade(t) {
 // Tunai: transaksi kas dibuat/diperbarui, tagihan lama (bila dulu kredit) dihapus
 function postTradeCash(tx, debt, data) {
   if (debt) state.debts = state.debts.filter(d => d !== debt);
-  if (tx) Object.assign(tx, data); else state.tx.push({id: uid(), created: Date.now(), ...data});
+  if (tx) DLG.txUbah(tx, data); else state.tx.push({id: uid(), created: Date.now(), ...data});
 }
 // Kredit: piutang/utang dibuat/diperbarui, transaksi kas lama (bila dulu tunai) dihapus
 function postTradeCredit(tx, debt, data) {
-  if (tx) state.tx = state.tx.filter(x => x !== tx);
+  if (tx) DLG.txHapus(x => x === tx);
   if (debt) Object.assign(debt, data); else state.debts.push({id: uid(), created: Date.now(), ...data});
 }
 $('btnCancelTrade').onclick = () => $('tradeDialog').close();
@@ -3433,10 +3622,11 @@ Object.assign(DLG, {
 });
 $('tradeForm').onsubmit = e => {
   const fail = msg => { e.preventDefault(); toast(msg); };
-  if (tradeReadOnly(editingTrade)) return fail(tradeReadOnly(editingTrade));
+  if (tradeReadOnly(editingTrade)) return DLG.costOnly(editingTrade) ? DLG.costSave(e) : fail(tradeReadOnly(editingTrade));
   const d = tradeDraft();
-  const err = DLG.tradeError(d) || DLG.tradeItemsError(d) || DLG.tradePayError(d);
+  const err = DLG.tradeError(d) || DLG.tradeItemsError(d) || DLG.tradePayError(d) || DLG.costFormError(d);
   if (err) return fail(err);
+  if (DLG.ptrTanya(e, d)) return;
   const id = editingTrade?.id || uid(), cand = {...d, id};
   const r = stockCalc([...state.trades.filter(t => t !== editingTrade), cand]);
   if (r.neg.size) return fail('Stok tidak cukup: ' + [...r.neg].map(x => itemOf(x)?.name).join(', '));
@@ -3451,7 +3641,7 @@ $('btnDeleteTrade').onclick = () => {
   if (stockCalc(state.trades.filter(x => x !== t)).neg.size) return toast('Pembelian ini sudah terjual; hapus penjualannya dulu.');
   const reason = askReason('menghapus jual/beli'); if (!reason) return;
   log('hapus', 'jual beli', t.id, `${tradeSummary(t)} · alasan: ${reason}`);
-  state.tx = state.tx.filter(x => x.tradeId !== t.id);
+  DLG.txHapus(x => x.tradeId === t.id);
   state.debts = state.debts.filter(x => x.tradeId !== t.id);
   state.trades = state.trades.filter(x => x !== t);
   $('tradeDialog').close(); save(); toast('Data dihapus (tercatat di jejak audit)');
@@ -3550,7 +3740,7 @@ function delReturn(id) {
   const reason = askReason('menghapus retur'); if (!reason) return;
   log('hapus', 'retur', r.id, `${r.ref} · ${r.date} · ${rp(r.dpp)} · alasan: ${reason}`);
   state.returns = rest;
-  state.tx = state.tx.filter(t => t.returnId !== r.id);
+  DLG.txHapus(t => t.returnId === r.id);
   document.querySelectorAll('dialog[open]').forEach(x => x.close());
   save(); toast('Retur dihapus (tercatat di jejak audit)');
 }
@@ -4751,7 +4941,7 @@ $('btnDeleteRun').onclick = () => {
   if (state.payrolls.some(x => x !== p && x.period > p.period && x.period.slice(0, 4) === p.period.slice(0, 4) && x.period.endsWith('-12'))) return toast('Gaji Desember tahun ini sudah dihitung; hapus gaji Desember dulu.');
   const reason = askReason('menghapus penggajian'); if (!reason) return;
   log('hapus', 'penggajian', p.id, `${p.ref} · ${p.period} · alasan: ${reason}`);
-  state.tx = state.tx.filter(t => t.payrollId !== p.id);
+  DLG.txHapus(t => t.payrollId === p.id);
   state.payrolls = state.payrolls.filter(x => x !== p);
   $('prDialog').close(); save(); toast('Penggajian dihapus (tercatat di jejak audit)');
 };
@@ -4859,17 +5049,27 @@ const BIZ_REPORTS = {
     const rows = sorted(state.trades.filter(t => t.kind === 'sale' && inRange(t.date, from, to))).reverse(), cogs = M().stock.cogs;
     const rets = state.returns.filter(r => r.kind === 'sale' && inRange(r.date, from, to)), rcost = M().stock.rcost;
     const per = new Map(); let tr = 0, tc = 0;
-    rets.forEach(r => { tr -= r.dpp; tc -= rcost.get(r.id) || 0; });
-    rows.forEach(t => { const total = tradeTotal(t), c = cogs.get(t.id) || 0; tr += total; tc += c;
+    rets.forEach(r => { tr -= DLG.ptrRetNet(r); tc -= rcost.get(r.id) || 0; });
+    rows.forEach(t => { const total = DLG.ptrNet(t), c = cogs.get(t.id) || 0; tr += total; tc += c;
       const sub = t.lines.reduce((s, l) => s + l.qty * l.price, 0) || 1;
       t.lines.forEach(l => { const r = per.get(l.itemId) || {qty: 0, rev: 0}; r.qty += l.qty; r.rev += l.qty * l.price * total / sub; per.set(l.itemId, r); }); });
     return [kopEl('Laba Penjualan', period), tbl(thead(th('Tanggal'), th('No. Bukti'), th('Pelanggan'), th('Penjualan', 1), th('HPP', 1), th('Laba kotor', 1), th('Margin', 1)),
-      rows.map(t => { const total = tradeTotal(t), c = cogs.get(t.id) || 0; return el('tr', null, nw(fmtDate(t.date)), td(t.ref), td(partyOf(t)), n(rp(total)), n(rp(c)), n(rp(total - c)), n(total ? pct((total - c) / total * 100) : '—')); }),
-      rets.map(r => { const c = rcost.get(r.id) || 0; return el('tr', null, nw(fmtDate(r.date)), td(r.ref), td('Retur penjualan'), n(`(${rp(r.dpp)})`), n(`(${rp(c)})`), n(`(${rp(r.dpp - c)})`), td()); }),
+      rows.map(t => { const total = DLG.ptrNet(t), c = cogs.get(t.id) || 0; return el('tr', null, nw(fmtDate(t.date)), td(t.ref), td(partyOf(t) + (t.cost ? ' (komisi perantara)' : '')), n(rp(total)), n(rp(c)), n(rp(total - c)), n(total ? pct((total - c) / total * 100) : '—')); }),
+      rets.map(r => { const c = rcost.get(r.id) || 0, v = DLG.ptrRetNet(r); return el('tr', null, nw(fmtDate(r.date)), td(r.ref), td('Retur penjualan'), n(`(${rp(v)})`), n(`(${rp(c)})`), n(`(${rp(v - c)})`), td()); }),
       el('tr', {class: 'total'}, el('td', {colspan: 3}, 'Total'), n(rp(tr)), n(rp(tc)), n(rp(tr - tc)), n(tr ? pct((tr - tc) / tr * 100) : '—'))),
       el('h3', null, 'Penjualan per barang/jasa'), tbl(thead(th('Barang/Jasa'), th('Terjual', 1), th('Penjualan bersih', 1)),
         [...per.entries()].sort((a, b) => b[1].rev - a[1].rev).map(([id, r]) => el('tr', null, td(itemOf(id)?.name || '(terhapus)'), n(`${fmtQty(r.qty)} ${itemOf(id)?.unit ?? ''}`), n(rp(r.rev))))),
       pMuted('HPP memakai metode rata-rata tertimbang (moving average). Diskon pada nota dibagi merata sesuai nilai barang.'), signEl()];
+  },
+  perantara(from, to, period) {
+    const td = v => el('td', null, v), n = v => el('td', {class: 'num'}, v === null ? '—' : rp(v)), rows = DLG.ptrRows(from, to), masa = [...new Set(rows.map(r => r.ym))], isi = rows.filter(r => r.cost);
+    const jumlah = (list, k) => list.reduce((s, r) => s + r[k], 0);
+    return [kopEl('Periksa Invoice Perantara', period), pMuted(`${rows.length} penjualan jasa, ${rows.length - isi.length} belum berisi harga beli. Laporan ini hanya membaca dan tidak mengubah apa pun. Abaikan invoice untuk jasa yang dikerjakan sendiri.`),
+      tbl(thead(th('Masa'), th('No. Invoice'), th('Pelanggan'), th('Harga jual', 1), th('Harga beli', 1), th('PPh dari harga jual (dihitung)', 1), th('PPh dari komisi (dihitung)', 1), th('Selisih (dihitung)', 1)),
+        rows.length ? masa.map(ym => { const m = rows.filter(r => r.ym === ym), b = m.filter(r => r.cost); return [m.map(r => el('tr', null, td(ymLabel(ym)), td(r.ref), td(r.party), n(r.sell), n(r.cost), n(r.full), n(r.fee), n(r.diff))),
+          el('tr', {class: 'total'}, el('td', {colspan: 3}, `Jumlah ${ymLabel(ym)}`), n(jumlah(m, 'sell')), n(jumlah(b, 'cost')), n(jumlah(m, 'full')), n(b.length ? jumlah(b, 'fee') : null), n(b.length ? jumlah(b, 'diff') : null))]; })
+          : el('tr', null, el('td', {colspan: 8, class: 'muted'}, 'Belum ada penjualan jasa di periode ini.'))),
+      pMuted('Invoice tanpa harga beli dibukukan sebesar harga jual penuh. ' + (company ? 'Di mode perusahaan, harga beli belum bisa diisi pada invoice; penjualan perantara berikutnya dicatat lewat Transaksi > + Perantara. ' : 'Untuk mengoreksi, buka invoicenya di Jual/Beli, centang Perantara, lalu isi harga beli. ') + (state.company.basis === 'kas' ? 'Masa di sini menurut tanggal invoice, sedangkan Rekap PPh Final basis kas mengikuti bulan uangnya diterima, jadi angka per bulannya bisa berbeda.' : 'Masa menurut tanggal invoice.') + ' Retur tidak dihitung di sini. Angka PPh dibulatkan per invoice, jadi jumlahnya bisa berbeda beberapa rupiah dari Rekap PPh Final. Cocokkan dengan bukti setor sebelum mengambil keputusan pajak.'), signEl()];
   },
   stok(from, to) {
     const asOf = to || today();
@@ -5189,10 +5389,10 @@ Object.assign(DLG, {
     if (reachable) {
       const plan = DLG.accPlan(remote, meta, !!local);
       if (plan.take) {
-        localStorage.setItem(storeKey, remote.payload);
+        if (!REMOTE.lega(() => REMOTE.muat(storeKey, remote.payload))) localStorage.setItem(storeKey, remote.payload);
         writeMeta({updatedAt: remote.updatedAt, base: remote.updatedAt, dirty: false});
         REMOTE.recall();
-      } else { syncBase = plan.base; if (!plan.dirty && local) writeMeta({updatedAt: meta.updatedAt, base: plan.base, dirty: false}); }
+      } else { syncBase = plan.base; if (!plan.dirty && local) writeMeta({updatedAt: meta.updatedAt, base: plan.base, dirty: false, naik: meta.naik}); }
       dirty = plan.dirty;
     }
     cloudReachable = reachable; // data tanpa akun digabung di start(), setelah data akun terbuka
