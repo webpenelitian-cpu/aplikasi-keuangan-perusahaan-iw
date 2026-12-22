@@ -108,7 +108,7 @@ const OMZET_CAP = 4800000000; // batas peredaran bruto PPh final UMKM per tahun
 
 // Identitas perusahaan diisi sendiri lewat menu Atur dan hanya tersimpan di perangkat/akun.
 const PROFILE = {
-  name: APP_NAME, tagline: APP_SLOGAN, logo: '',
+  name: APP_NAME, tagline: APP_SLOGAN, bizLines: '', logo: '',
   address: '', npwp: '', nib: '', phone: '', email: '',
   preparedName: '', preparedTitle: 'Bagian Keuangan',
   checkedName: '', checkedTitle: 'Pimpinan',
@@ -286,7 +286,7 @@ const cleanLine = l => ({itemId: cleanId(l?.itemId), qty: cleanQty(l?.qty), pric
 // Isian SPJ perjalanan dinas (menempel pada invoice penjualan): hanya bidang yang terisi yang disimpan
 const spjExtra = v => {
   const o = obj(v), r = {};
-  for (const [k, max] of [['no', 20], ['date', 10], ['to', 160], ['addr', 300], ['person', 120], ['nip', 40], ['dest', 160], ['go', 10], ['back', 10], ['basis', 200], ['place', 60], ['forText', 400], ['flight', 200], ['pax', 80], ['names', 4000], ['code', 60], ['tickets', 4000], ['party', 160]]) {
+  for (const [k, max] of [['no', 20], ['date', 10], ['to', 160], ['addr', 300], ['person', 120], ['nip', 40], ['dest', 160], ['go', 10], ['back', 10], ['basis', 200], ['place', 60], ['forText', 400], ['flight', 200], ['pax', 80], ['names', 4000], ['code', 60], ['tickets', 4000], ['party', 160], ...DLG.SPJ_RINCI.map(x => [x[0], x[2]])]) {
     const v = cleanStr(o?.[k], max).trim();
     if (v) r[k] = v;
   }
@@ -749,7 +749,7 @@ const MERGE = {
       lines: p.lines.map(l => ({...l, empId: empMap.get(l.empId) ?? l.empId}))});
     c.stats.payrolls++;
   },
-  COMPANY_KEYS: ['name', 'tagline', 'logo', 'signImg', 'stampImg', 'address', 'npwp', 'nib', 'phone', 'email', 'preparedName', 'checkedName', 'taxYear', 'bankInfo', 'invoiceNote'],
+  COMPANY_KEYS: ['name', 'tagline', 'bizLines', 'logo', 'signImg', 'stampImg', 'address', 'npwp', 'nib', 'phone', 'email', 'preparedName', 'checkedName', 'taxYear', 'bankInfo', 'invoiceNote'],
   company(S, L) {
     for (const k of MERGE.COMPANY_KEYS) if (!S.company[k] && L.company[k]) S.company[k] = L.company[k];
   },
@@ -2199,7 +2199,7 @@ function reportCsv() {
 }
 
 /* ---------- Pengaturan ---------- */
-const PROFILE_FIELDS = {pName: 'name', pTagline: 'tagline', pAddress: 'address', pNpwp: 'npwp', pNib: 'nib', pPhone: 'phone',
+const PROFILE_FIELDS = {pName: 'name', pTagline: 'tagline', pBiz: 'bizLines', pAddress: 'address', pNpwp: 'npwp', pNib: 'nib', pPhone: 'phone',
   pEmail: 'email', pPrepName: 'preparedName', pPrepTitle: 'preparedTitle', pCheckName: 'checkedName', pCheckTitle: 'checkedTitle',
   pPph: 'pphRate', pEntity: 'entity', pTaxYear: 'taxYear', pBasis: 'basis', pBank: 'bankInfo', pInvNote: 'invoiceNote', pNitku: 'nitku'};
 function renderHeader() {
@@ -3486,12 +3486,15 @@ Object.assign(DLG, {
   inv2StatusOf: (kurang, paidSum) => (kurang <= 0 ? 'lunas' : paidSum > 0 ? 'sebagian' : 'belum'),
   INV2_STATUS: {lunas: 'LUNAS', sebagian: 'SEBAGIAN DIBAYAR', belum: 'BELUM DIBAYAR'},
   inv2Status: st => el('div', {class: 'inv2-status ' + st}, DLG.INV2_STATUS[st]),
-  inv2Parties(t) {
+  inv2Info(t) {
     const kv = [['Jatuh tempo', t.pay === 'credit' ? (t.due ? fmtDate(t.due) : 'Sesuai kesepakatan') : 'Saat diterima'], ['No. PO / kontrak', t.poNo], ['No. faktur pajak', t.fpNo]].filter(x => x[1]);
+    return kv.map(([k, v]) => k + ': ' + v).join(' · ');
+  },
+  inv2Parties(t) {
     return el('div', {class: 'inv2-two'},
       el('div', null, el('div', {class: 'inv2-lbl'}, 'Ditagihkan kepada'), el('b', null, partyOf(t)), t.custAddr ? [el('br'), t.custAddr] : null, t.custNpwp ? [el('br'), 'NPWP ' + t.custNpwp] : null),
       el('div', null, t.subject ? [el('div', {class: 'inv2-lbl'}, 'Perihal'), el('div', null, t.subject)] : null,
-        el('div', {class: 'inv2-small', style: 'margin-top:6px'}, kv.map(([k, v]) => k + ': ' + v).join(' · '))));
+        el('div', {class: 'inv2-small', style: 'margin-top:6px'}, DLG.inv2Info(t))));
   },
   inv2Row: (no, label, amt, cls, sub) => el('tr', cls ? {class: cls} : null, el('td', null, no), el('td', null, label, sub ? [el('br'), el('span', {class: 'inv2-small'}, sub)] : null), el('td', {class: 'rp'}, amt)),
   inv2Neg: v => '− ' + rp(v),
@@ -3512,6 +3515,12 @@ Object.assign(DLG, {
     const ids = new Set(retOf(t).filter(r => r.settle === 'cash').map(r => r.id));
     return state.tx.filter(x => ids.has(x.returnId)).sort((x, y) => cmpText(x.date, y.date)).map(x => ({date: x.date, how: accName(x.accountId), ref: x.ref, amt: x.amount}));
   },
+  // Nilai, pembayaran, dan kekurangan satu invoice; dipakai cetakan dan ekspor Excel
+  invKeadaan(t) {
+    const n = DLG.invNums(t), pays = DLG.invPays(t), refunds = DLG.invRefunds(t), paidSum = pays.reduce((s, p) => s + p.amt, 0);
+    const back = refunds.reduce((s, p) => s + p.amt, 0);
+    return {n, pays, refunds, paidSum, kurang: n.debt ? Math.max(0, remainOf(n.debt)) : Math.max(0, n.due - paidSum + back)};
+  },
   inv2Table(t, n, pays, kurang, refunds) {
     const row = DLG.inv2Row, neg = DLG.inv2Neg;
     return el('table', null, el('tbody', null,
@@ -3525,11 +3534,11 @@ Object.assign(DLG, {
       row('', 'KEKURANGAN', kurang > 0 ? rp(kurang) : 'LUNAS', 'inv2-total')));
   },
   // Terbilang kekurangan (atau total bila belum ada pembayaran); rekening tujuan bila masih ada kekurangan; catatan hanya bila diisi
+  inv2Kata: (kurang, paidSum, n) => [kurang > 0 ? (paidSum > 0 ? 'Terbilang kekurangan: ' : 'Terbilang: ') : (n.retAmt ? 'Terbilang (setelah retur): ' : 'Terbilang: '), terbilang(kurang > 0 ? kurang : n.due) + '.'],
   inv2Notes(t, kurang, paidSum, n) {
-    const c = state.company, note = t.desc || c.invoiceNote;
-    const label = kurang > 0 ? (paidSum > 0 ? 'Terbilang kekurangan: ' : 'Terbilang: ') : (n.retAmt ? 'Terbilang (setelah retur): ' : 'Terbilang: ');
+    const c = state.company, note = t.desc || c.invoiceNote, [label, kata] = DLG.inv2Kata(kurang, paidSum, n);
     return el('div', {class: 'inv2-ket'},
-      el('div', null, el('b', null, label), terbilang(kurang > 0 ? kurang : n.due) + '.'),
+      el('div', null, el('b', null, label), kata),
       c.bankInfo && kurang > 0 ? el('div', {class: 'inv2-bank'}, el('div', {class: 'inv2-lbl'}, 'Pembayaran kekurangan ke'), el('b', null, c.bankInfo), el('br'),
         'Cantumkan nomor invoice ', el('b', null, t.ref ?? ''), ' pada berita transfer.') : null,
       note ? el('div', {style: 'margin-top:8px'}, el('b', null, 'Catatan: '), note) : null);
@@ -3561,9 +3570,7 @@ Object.assign(DLG, {
   },
 });
 function printInvoice(t) {
-  const n = DLG.invNums(t), pays = DLG.invPays(t), refunds = DLG.invRefunds(t), paidSum = pays.reduce((s, p) => s + p.amt, 0);
-  const back = refunds.reduce((s, p) => s + p.amt, 0);
-  const kurang = n.debt ? Math.max(0, remainOf(n.debt)) : Math.max(0, n.due - paidSum + back);
+  const {n, pays, refunds, paidSum, kurang} = DLG.invKeadaan(t);
   const qr = t.qrText ? el('img', {alt: 'QR'}) : null;
   $('printArea').replaceChildren(el('div', {class: 'inv2'},
     DLG.inv2Head(t, DLG.inv2StatusOf(kurang, paidSum)),
@@ -3580,8 +3587,12 @@ function printInvoice(t) {
 Object.assign(DLG, {
   SPJ_HEAD: {to: 'spjTo', addr: 'spjAddr', person: 'spjPerson', nip: 'spjNip', dest: 'spjDest', go: 'spjGo', back: 'spjBack', basis: 'spjBasis', place: 'spjPlace', forText: 'spjFor', date: 'spjDate'},
   SPJ_ITEM: [['flight', 'Maskapai, nomor, rute, tanggal', 200], ['pax', 'Jumlah penumpang (mis. 2 dewasa)', 80], ['names', 'Nama penumpang (satu per baris)', 4000], ['code', 'Kode booking', 60], ['tickets', 'No. e-tiket lengkap, berurutan (satu per baris)', 4000]],
+  // Rincian opsional untuk halaman Invoice dan E-tiket: hanya yang diisi yang disimpan dan dicetak
+  SPJ_RINCI: [['air', 'Maskapai · nomor penerbangan', 60], ['cls', 'Kelas', 30], ['trip', 'Jenis (mis. Penerbangan Pergi)', 40], ['stat', 'Status tiket (mis. Terbit)', 20], ['fly', 'Tanggal berangkat', 10], ['land', 'Tanggal tiba', 10], ['dep', 'Jam berangkat', 20], ['arr', 'Jam tiba', 20],
+    ['org', 'Kota asal (kode)', 60], ['des', 'Kota tujuan (kode)', 60], ['orgAp', 'Bandara asal', 80], ['desAp', 'Bandara tujuan', 80], ['bag', 'Fasilitas / bagasi', 60], ['paxInfo', 'Keterangan penumpang, urut seperti nama (mis. Perempuan · Dewasa)', 4000], ['guide', 'Panduan check-in (satu butir per baris; kosong = panduan umum)', 1500],
+    ['subj', 'Perihal di Invoice (boleh dua baris)', 201], ['uraian', 'Uraian di Invoice (kosong = nama barang/jasa)', 220], ['rinci', 'Rincian di Invoice, "Label: isi" per baris; awali spasi untuk sambungan, *tebal*', 3000], ['bayar', 'Pembayaran di Invoice, "Label: isi" per baris (kosong = dari catatan pembayaran)', 1000], ['depNote', 'Catatan di Invoice, *tebal*', 1000]],
   SPJ_ATT: ['Invoice', 'Kuitansi', 'E-tiket', 'Bukti transfer', 'Boarding pass', 'Folio hotel', 'Surat tugas'],
-  SPJ_TITIK: '....................', // nomor diisi tangan bila tidak bisa disimpan
+  SPJ_TITIK: '....................', SPJ_TTD: '(……………………………)', // nomor diisi tangan bila tidak bisa disimpan
   spjSales: party => state.trades.filter(t => t.kind === 'sale' && t.party === party).sort((x, y) => cmpText(x.date, y.date) || cmpText(x.ref, y.ref)),
   spjPicked() {
     const ids = [...$('spjList').querySelectorAll('input:checked')].map(x => x.dataset.id);
@@ -3624,10 +3635,12 @@ Object.assign(DLG, {
     const auto = {...saved, date: [saved.date || today(), DLG.spjMinTgl(list)].sort().pop(), person: list.length && !isian.some(Boolean) ? $('spjCust').value : saved.person};
     for (const [k, id] of Object.entries(DLG.SPJ_HEAD)) DLG.spjAuto($(id), auto[k] || '', baru);
     DLG.spjAttFill(saved, baru);
-    if (baru) DLG.spjKotak.clear();
+    if (baru) { DLG.spjKotak.clear(); DLG.spjBukti.clear(); DLG.spjMuat.clear(); }
     for (const t of list) if (!DLG.spjKotak.has(t.id)) DLG.spjKotak.set(t.id, DLG.spjDetail(t));
     $('spjDetails').replaceChildren(...list.map(t => DLG.spjKotak.get(t.id)));
   },
+  spjBukti: new Map(), // gambar bukti transfer per invoice: hanya selama dialog, tidak pernah disimpan
+  spjMuat: new Map(), // gambar bukti yang masih dibaca, per invoice
   spjKotak: new Map(), // isian per invoice, tetap ada selama dialog terbuka walau centangnya dilepas
   spjAttFill(saved, baru) {
     const sign = $('spjSign'), atts = $('spjAtt'), att = saved.att || DLG.SPJ_ATT.slice(0, 4);
@@ -3648,13 +3661,29 @@ Object.assign(DLG, {
   spjAtts: () => [...$('spjAtt').querySelectorAll('input:checked')].map(x => x.value),
   spjBox: id => $('spjDetails').querySelector(`[data-id="${id}"]`),
   spjDetail(t) {
-    const x = DLG.spjOf(t);
-    return el('fieldset', {'data-id': t.id}, el('legend', null, t.ref), DLG.SPJ_ITEM.map(([k, label, max]) => {
-      const isi = el(max > 200 ? 'textarea' : 'input', {'data-k': k, maxlength: max, rows: max > 200 ? 3 : null});
-      isi.value = (x ? x[k] : k === 'flight' && t.subject) || '';
+    const x = DLG.spjOf(t), auto = {flight: t.subject, subj: t.subject};
+    const isian = ([k, label, max]) => {
+      const isi = el(max > 200 ? 'textarea' : 'input', {'data-k': k, maxlength: max, rows: max > 200 ? 3 : null, type: max === 10 ? 'date' : null});
+      isi.value = (x && (k !== 'subj' || x[k]) ? x[k] : auto[k]) || '';
       isi.dataset.auto = isi.value;
       return el('label', {class: 'f'}, label, isi);
-    }));
+    };
+    const berkas = el('input', {type: 'file', accept: 'image/png,image/jpeg,image/webp', multiple: true});
+    berkas.onchange = () => {
+      DLG.spjBukti.delete(t.id);
+      const janji = Promise.all([...berkas.files].map(DLG.spjBaca)).then(xs => { if (DLG.spjMuat.get(t.id) === janji) { DLG.spjMuat.delete(t.id); DLG.spjBukti.set(t.id, xs.filter(Boolean)); } return xs.every(Boolean); }); // pilihan yang sudah diganti diabaikan
+      DLG.spjMuat.set(t.id, janji);
+    };
+    return el('fieldset', {'data-id': t.id, 'data-ref': t.ref}, el('legend', null, t.ref), DLG.SPJ_ITEM.map(isian),
+      el('details', null, el('summary', null, 'Rincian Invoice, E-tiket, dan bukti transfer'), DLG.SPJ_RINCI.map(isian), el('label', {class: 'f'}, 'Gambar bukti transfer (dipilih setiap kali, tidak disimpan)', berkas)));
+  },
+  async spjBaca(f) {
+    try {
+      const g = new Image();
+      g.src = await new Promise((ok, gagal) => { const r = new FileReader(); r.onload = () => (LOGO_RE.test(r.result) ? ok(r.result) : gagal(r.result)); r.onerror = gagal; r.readAsDataURL(f); });
+      await g.decode();
+      return g.src;
+    } catch { toast(`Gambar "${f.name}" tidak bisa dibaca; pilih berkas lain.`); return ''; }
   },
   // Isian hanya disimpan pada periode terbuka dan, untuk peran terbatas, pada invoice buatannya sendiri
   spjBisaSimpan: t => !isLocked(t.date) && !DLG.milikOrangLain('trades/' + t.id),
@@ -3676,8 +3705,10 @@ Object.assign(DLG, {
     head.n = list.length;
     return list.map(t => {
       const old = t.spj?.no && t.spj.no !== head.no ? [...(t.spj.old || []), t.spj.no] : t.spj?.old;
-      return {t, x: spjExtra({...head, party: t.party, old, ...Object.fromEntries(DLG.SPJ_ITEM.map(([k]) => [k, DLG.spjBox(t.id).querySelector(`[data-k="${k}"]`).value]))})};
-    });
+      const isi = Object.fromEntries([...DLG.SPJ_ITEM, ...DLG.SPJ_RINCI].map(([k]) => [k, DLG.spjBox(t.id).querySelector(`[data-k="${k}"]`).value]));
+      if (isi.subj === t.subject) isi.subj = ''; // perihal yang sama tetap mengikuti invoice
+      return {t, x: spjExtra({...head, party: t.party, old, ...isi})};
+    }).sort((a, b) => cmpText(a.x?.fly || a.t.date, b.x?.fly || b.t.date)); // urut tanggal terbang bila diisi
   },
   // Isian yang tidak boleh dicetak: terpotong, tanggal mendahului invoice/pembayaran, jumlah nama tidak cocok, atau tidak ada nilainya. Mengembalikan pesan, kosong bila baik
   spjCek(rows) {
@@ -3724,87 +3755,207 @@ Object.assign(DLG, {
     return pre && r.every(x => x.startsWith(pre) && x.length > pre.length) ? r.map((x, i) => i ? x.slice(pre.length) : x).join(', ') : r.join(', ');
   },
   spjLines: lines => lines.map((x, i) => [i ? el('br') : null, x]),
-  spjKop(title, meta) {
-    const c = state.company, legal = [c.nib ? 'NIB ' + c.nib : '', c.npwp ? 'NPWP ' + c.npwp : ''].filter(Boolean).join(' · ');
+  // Format surat: tanggal panjang, "Rp" tanpa spasi, terbilang huruf kecil (cetakan dan Excel)
+  spjTgl: d => d ? new Date(d + 'T00:00').toLocaleDateString('id-ID', {day: 'numeric', month: 'long', year: 'numeric'}) : '',
+  spjRentang: h => [h.go, h.back].filter(Boolean).map(DLG.spjTgl).join(' – '),
+  spjRp: n => 'Rp' + NUM_ID.format(n),
+  spjKata: n => terbilang(n).toLowerCase(),
+  spjKop(title, meta, jenis) {
+    const c = state.company, telp = c.phone ? 'Telp/WA ' + c.phone : '', nib = c.nib ? 'NIB ' + c.nib : '', satu = (...a) => a.filter(Boolean).join(' · ');
+    const isi = {invoice: [c.address, telp, c.email, nib], tiket: [c.address, satu(telp, c.email)]}[jenis] || [c.address, satu(telp, c.email), satu(nib, c.npwp ? 'NPWP ' + c.npwp : '')];
     return el('div', {class: 'spj-kop'},
-      el('div', {class: 'spj-co'}, logoEl(56), el('div', null, el('b', null, c.name || 'Nama Perusahaan'), DLG.inv2Contact(c), legal ? el('div', {class: 'inv2-small'}, legal) : null)),
-      el('div', {class: 'spj-judul'}, el('h1', null, title), el('table', null, el('tbody', null, meta.map(([k, v]) => el('tr', null, el('td', null, k), el('td', null, v)))))));
+      el('div', {class: 'spj-co'}, logoEl(58), el('div', null, el('b', null, c.name || 'Nama Perusahaan'), el('br'), el('span', {class: 'spj-kecil'}, isi.filter(Boolean).join('\n')))),
+      el('div', null, el('h1', null, title), el('table', {class: 'spj-meta'}, el('tbody', null, meta.map(([k, v]) => el('tr', null, el('td', null, k), el('td', null, v)))))));
   },
-  spjField: (k, v) => el('tr', null, el('td', null, k), el('td', null, v || '')),
+  spjKaki() {
+    const c = state.company;
+    return c.tagline || c.bizLines ? el('div', {class: 'spj-kaki'}, c.tagline ? el('i', null, c.tagline) : null, c.bizLines ? (c.tagline ? ' · ' : '') + c.bizLines : null) : null;
+  },
+  // isi = nama sel di lembar Data (ekspor Excel)
+  spjField: (k, v, isi) => el('tr', null, el('td', null, k), el('td', {'data-isi': isi}, v || '\u00a0')),
   spjIdentity(h) {
     const f = DLG.spjField, tbl = (...rows) => el('table', {class: 'spj-isian'}, el('tbody', null, rows));
-    const range = [h.go, h.back].filter(Boolean).map(fmtDate).join(' – ');
-    return [el('div', {class: 'spj-dua'}, tbl(f('Kepada (instansi)', h.to), f('Alamat', h.addr)), tbl(f('Pelaksana', h.person), f('NIP/NIK', h.nip))),
-      tbl(f('Tujuan perjalanan dinas', h.dest), f('Tanggal berangkat – kembali', range), f('Dasar (Surat Tugas/SPT No. & tgl)', h.basis))];
+    return [el('div', {class: 'spj-dua'}, tbl(f('Kepada (instansi)', h.to, 'to'), f('Alamat', h.addr, 'addr')), tbl(f('Pelaksana', h.person, 'person'), f('NIP/NIK', h.nip, 'nip'))),
+      tbl(f('Tujuan perjalanan dinas', h.dest, 'dest'), f('Tanggal berangkat – kembali', DLG.spjRentang(h), 'range'), f('Dasar (Surat Tugas/SPT No. & tgl)', h.basis, 'basis'))];
   },
-  // Semua pos invoice beserta rinciannya selalu tampil; isian maskapai hanya menambah
-  spjPos: t => t.lines.flatMap(p => [DLG.inv2Item(p), p.note]),
+  // Semua pos invoice beserta rinciannya tampil; nama pos "Tiket…" tunggal diganti isian maskapai supaya tidak ganda
+  spjPos: (t, flight, names) => t.lines.flatMap(p => [...(flight && t.lines.length === 1 && /^tiket\b/i.test(itemOf(p.itemId)?.name) ? [names ? '' : p.note] : [DLG.inv2Item(p), p.note])]).filter(Boolean),
   spjRow({t, x}, i) {
-    const names = DLG.spjNames(x.names || ''), pos = DLG.spjPos(t);
-    return el('tr', {class: 'spj-item'}, el('td', null, i + 1),
-      el('td', null, [x.flight, ...pos].filter(Boolean).map(u => el('div', null, u)), el('div', null, x.pax ? x.pax + ' ' : null, el('span', {class: 'inv2-small'}, (x.pax ? '· ' : '') + t.ref)),
-        names.length ? el('div', {class: 'inv2-small'}, names.map((n, j) => [j ? ' · ' : null, el('span', {class: 'spj-nw'}, n)])) : null),
-      el('td', null, x.code ? el('b', {class: 'spj-kode'}, x.code) : null, el('div', {class: 'inv2-small'}, DLG.spjLines(DLG.spjTickets(x.tickets || '')))),
+    const names = DLG.spjNames(x.names || ''), pos = DLG.spjPos(t, x.flight, x.names);
+    return el('tr', {class: 'spj-item', 'data-inv': i}, el('td', null, i + 1),
+      el('td', null, [x.flight, ...pos].filter(Boolean).map(u => el('div', null, u)), el('div', null, x.pax ? x.pax + ' ' : null, el('span', {class: 'spj-inv'}, (x.pax ? '· ' : '') + t.ref)),
+        names.length ? el('div', {class: 'spj-kecil spj-sub'}, names.map((n, j) => [j ? ' · ' : null, el('span', {class: 'spj-nw'}, n)])) : null),
+      el('td', null, x.code ? el('b', {class: 'spj-kode'}, x.code) : null, el('div', {class: 'spj-kecil spj-sub'}, DLG.spjLines(DLG.spjTickets(x.tickets || '')))),
       el('td', {class: 'rp'}, NUM_ID.format(DLG.invNums(t).due)));
   },
-  spjTtd(h) {
-    const c = state.company, ttd = h.sign && LOGO_RE.test(c.signImg || ''), cap = h.sign && LOGO_RE.test(c.stampImg || '');
-    const name = c.name || 'Nama Perusahaan';
-    return el('div', {class: 'spj-ttd'},
-      el('div', null, el('div', null, 'Diterima oleh,', el('br'), 'Pelanggan'), el('div', {class: 'inv2-sigbox'}), el('b', null, '(..............................)'), el('div', {class: 'inv2-small'}, 'Nama jelas & tanggal')),
-      el('div', null, el('div', null, 'Hormat kami,', el('br'), name),
-        el('div', {class: 'inv2-sigbox'}, cap ? el('img', {class: 'inv2-stempel', src: c.stampImg, alt: 'Stempel'}) : null, ttd ? el('img', {class: 'inv2-ttd', src: c.signImg, alt: 'Tanda tangan'}) : null),
-        el('b', {class: 'spj-nama'}, c.checkedName || '(..............................)'), el('div', {class: 'inv2-small'}, c.checkedTitle)));
+  spjGbr(sign) {
+    const c = state.company, ada = v => sign && LOGO_RE.test(v || '');
+    return el('div', {class: 'inv2-sigbox'}, ada(c.stampImg) ? el('img', {class: 'inv2-stempel', src: c.stampImg, alt: 'Stempel'}) : null, ada(c.signImg) ? el('img', {class: 'inv2-ttd', src: c.signImg, alt: 'Tanda tangan'}) : null);
+  },
+  spjNamaTtd: () => [el('b', {class: 'spj-nama'}, state.company.checkedName || DLG.SPJ_TTD), el('br'), el('span', {class: 'spj-kecil'}, state.company.checkedTitle)],
+  spjTtd: h => el('div', {class: 'spj-ttd'},
+    el('div', null, 'Diterima oleh,', el('br'), 'Pelanggan', DLG.spjGbr(false), el('b', null, DLG.SPJ_TTD), el('br'), el('span', {class: 'spj-kecil'}, 'Nama jelas & tanggal')),
+    el('div', null, 'Hormat kami,', el('br'), state.company.name || 'Nama Perusahaan', DLG.spjGbr(h.sign), DLG.spjNamaTtd())),
+  // Teks yang sama untuk cetakan dan ekspor Excel
+  spjTeks(rows, h, lunas) {
+    const name = state.company.name || 'Nama Perusahaan', ada = a => (h.att || []).includes(a) && (lunas || a !== 'Kuitansi') && (a !== 'Bukti transfer' || DLG.spjTransfer(rows.map(r => r.t)));
+    return {ada,
+      catatan: `satu baris untuk satu invoice; jumlah per baris sama dengan total invoice${rows.some(r => DLG.invNums(r.t).retAmt > 0) ? ' setelah retur' : ''}${lunas && ada('Bukti transfer') ? ' dan bukti transfer terlampir' : ''}.${ada('E-tiket') ? ' E-tiket terlampir sesuai pemesanan.' : ''}`,
+      pernyataan: lunas ? `${name} menyatakan bahwa harga pada surat ini adalah jumlah yang sebenarnya dibayarkan sesuai invoice di atas${ada('Bukti transfer') ? ' dan bukti terlampir' : ''}, dan telah diterima lunas.` : `${name} menyatakan bahwa harga pada surat ini sesuai invoice di atas dan belum lunas.`};
   },
   spjPage(rows, h, total, lunas) {
-    const c = state.company, name = c.name || 'Nama Perusahaan', status = el('b', {class: lunas ? 'spj-lunas' : 'spj-belum'}, lunas ? 'LUNAS' : 'BELUM LUNAS'), ada = a => (h.att || []).includes(a) && (lunas || a !== 'Kuitansi') && (a !== 'Bukti transfer' || DLG.spjTransfer(rows.map(r => r.t)));
-    return el('div', {class: 'spj-hal'},
-      DLG.spjKop('SPJ', [['No.', el('b', null, h.no || DLG.SPJ_TITIK)], ['Tanggal', fmtDate(h.date)], ['No. Invoice', DLG.spjRefs(rows)], ['Status', status]]),
+    const warna = lunas ? 'spj-lunas' : 'spj-belum', {ada, catatan, pernyataan} = DLG.spjTeks(rows, h, lunas);
+    return el('div', {class: 'spj-hal', 'data-lembar': 'SPJ'},
+      DLG.spjKop('SPJ', [['No.', el('b', null, h.no || DLG.SPJ_TITIK)], ['Tanggal', DLG.spjTgl(h.date)], ['No. Invoice', DLG.spjRefs(rows)], ['Status', el('b', {class: warna}, lunas ? 'Lunas' : 'Belum lunas')]]),
       el('div', {class: 'spj-jdl'}, 'SURAT PERTANGGUNGJAWABAN BIAYA PERJALANAN DINAS'),
       DLG.spjIdentity(h),
-      el('table', {class: 'spj-rinci'}, el('thead', null, el('tr', null, el('th', null, 'No.'), el('th', null, 'Uraian'), el('th', null, 'Kode booking / No. e-tiket'), el('th', {class: 'rp'}, 'Harga (Rp)'))),
+      el('table', {class: 'spj-rinci'}, el('thead', null, el('tr', null, el('th', null, 'No.'), el('th', null, 'Uraian'), el('th', null, 'Kode booking / No. e-tiket'), el('th', null, 'Harga (Rp)'))),
         el('tbody', null, rows.map(DLG.spjRow))),
-      el('div', {class: 'spj-jumlah'}, el('div', null, el('div', {class: 'spj-lbl'}, 'Terbilang'), el('i', null, terbilang(total))),
-        el('div', {class: 'spj-total'}, el('b', null, 'Total'), el('b', null, rp(total)), el('span', null, 'Status'), status.cloneNode(true))),
-      el('div', {class: 'spj-cat'}, el('div', null, el('b', null, 'Catatan: '), `satu baris untuk satu invoice; jumlah per baris sama dengan total invoice${rows.some(r => DLG.invNums(r.t).retAmt > 0) ? ' setelah retur' : ''}${lunas && ada('Bukti transfer') ? ' dan bukti transfer terlampir' : ''}.${ada('E-tiket') ? ' E-tiket terlampir sesuai pemesanan.' : ''}`),
-        el('div', null, el('b', null, 'Pernyataan: '), lunas ? `${name} menyatakan bahwa harga pada surat ini adalah jumlah yang sebenarnya dibayarkan sesuai invoice di atas, dan telah diterima lunas.` : `${name} menyatakan bahwa harga pada surat ini sesuai invoice di atas dan belum lunas.`)),
-      el('div', {class: 'spj-lampiran'}, el('span', {class: 'spj-lbl'}, 'Lampiran'), DLG.SPJ_ATT.map(a => el('span', {class: 'spj-nw'}, ada(a) ? '☑ ' : '☐ ', a))),
+      el('div', {class: 'spj-jumlah'}, el('div', null, el('div', {class: 'spj-lbl'}, 'Terbilang'), el('i', {'data-isi': 'kata'}, DLG.spjKata(total))),
+        el('table', {class: 'spj-total'}, el('tbody', null, el('tr', null, el('td', null, 'Total'), el('td', null, DLG.spjRp(total))), el('tr', null, el('td', null, 'Status'), el('td', {class: warna}, lunas ? 'LUNAS' : 'BELUM LUNAS'))))),
+      el('div', {class: 'spj-cat'}, el('div', null, el('b', null, 'Catatan: '), catatan),
+        el('div', null, el('b', null, 'Pernyataan: '), pernyataan)),
+      el('div', {class: 'spj-lampiran'}, el('span', {class: 'spj-lbl'}, 'Lampiran'), DLG.SPJ_ATT.map(a => el('span', {class: 'spj-nw'}, el('span', {class: 'spj-cek'}, ada(a) ? '✓' : ''), a))),
       DLG.spjTtd(h),
-      c.tagline ? el('div', {class: 'spj-kaki'}, c.tagline) : null);
+      DLG.spjKaki());
+  },
+  spjUntuk(rows, h) {
+    const flights = rows.map(r => r.x.flight).filter(Boolean).join('; '), refs = rows.map(r => r.t.ref).join(', ');
+    return h.forText || `Biaya perjalanan dinas${flights ? ': ' + flights : ''} (${refs})`;
   },
   spjKwt(rows, h, total) {
-    const c = state.company, f = DLG.spjField, refs = rows.map(r => r.t.ref).join(', '), no = h.no ? h.no.replace('SPJ', 'KWT') : DLG.SPJ_TITIK;
-    const flights = rows.map(r => r.x.flight).filter(Boolean).join('; ');
-    return el('div', {class: 'spj-hal spj-kwt'},
-      DLG.spjKop('KUITANSI', [['No.', el('b', null, no)], ['Tanggal', fmtDate(h.date)], ['Ref. SPJ', h.no || DLG.SPJ_TITIK], ['Ref. Invoice', DLG.spjRefs(rows)]]),
-      el('table', {class: 'spj-isian'}, el('tbody', null, f('Telah terima dari', h.to || rows[0].t.party), f('Uang sejumlah', el('b', null, rp(total))),
-        f('Terbilang', el('i', null, terbilang(total))), f('Untuk pembayaran', h.forText || `Biaya perjalanan dinas${flights ? ': ' + flights : ''} (${refs})`))),
-      el('div', {class: 'spj-kanan'}, el('div', null, [h.place, fmtDate(h.date)].filter(Boolean).join(', ')), el('div', null, c.name || 'Nama Perusahaan'),
-        el('div', {class: 'spj-meterai'}, el('div', {class: 'inv-stamp'}, 'Meterai Rp10.000')),
-        el('b', {class: 'spj-nama'}, c.checkedName || '(..............................)'), el('div', {class: 'inv2-small'}, c.checkedTitle)));
+    const c = state.company, f = DLG.spjField, no = h.no ? h.no.replace('SPJ', 'KWT') : DLG.SPJ_TITIK;
+    return el('div', {class: 'spj-hal spj-kwt', 'data-lembar': 'Kuitansi'},
+      DLG.spjKop('KUITANSI', [['No.', el('b', null, no)], ['Tanggal', DLG.spjTgl(h.date)], ['Ref. SPJ', h.no || DLG.SPJ_TITIK], ['Ref. Invoice', DLG.spjRefs(rows)]]),
+      el('table', {class: 'spj-isian'}, el('tbody', null, f('Telah terima dari', h.to || rows[0].t.party, 'from'), f('Uang sejumlah', el('b', null, DLG.spjRp(total))),
+        f('Terbilang', el('i', null, DLG.spjKata(total)), 'kata'), f('Untuk pembayaran', DLG.spjUntuk(rows, h), 'forText'), f('\u00a0'))),
+      el('div', {class: 'spj-kanan'}, el('span', {'data-isi': 'terbit'}, [h.place, DLG.spjTgl(h.date)].filter(Boolean).join(', ')), el('br'), el('br'), el('div', null, c.name || 'Nama Perusahaan'),
+        el('div', {class: 'spj-meterai'}, el('div', null, 'Meterai\nRp10.000')), DLG.spjNamaTtd()));
   },
-  spjPrint() {
+  // *tebal* di dalam teks isian
+  spjTebal: s => String(s).split(/\*([^*\n]+)\*/).map((x, i) => (i % 2 ? el('b', null, x) : x)),
+  // Baris "Label: isi"; baris tanpa label atau berawalan spasi menyambung isi di atasnya
+  spjDet: (s, polos) => el('div', {class: 'spj-det'}, String(s).split('\n').map((b, i) => {
+    const m = b.match(/^(\p{Lu}[^:]{1,24}): (.*)$/u);
+    return [i ? el('br') : null, m ? el('span', null, m[1]) : null, m?.[1] === 'Penerbangan' && b.length < 100 ? el('bdi', {class: 'spj-nw'}, m[2]) : polos ? (m ? m[2] : b.trim()) : DLG.spjTebal(m ? m[2] : b.trim())];
+  })),
+  // Rincian pos pertama: isian SPJ, lalu catatan pos, lalu disusun dari isian yang ada
+  spjRinci(t, x) {
+    const tiket = DLG.spjTickets(x.tickets || ''), isi = [['Penumpang', DLG.spjNames(x.names || '').join('\n ')], ['Kode booking', x.code && `*${x.code}*`], ['No. tiket', tiket.join(tiket[0]?.endsWith('s.d.') ? ' ' : ', ')], ['Penerbangan', x.flight], ['Bagasi', x.bag]];
+    return x.rinci || t.lines[0].note || isi.filter(b => b[1]).map(b => b.join(': ')).join('\n');
+  },
+  spjBayar: ({pays, refunds}) => [...pays.map(p => ['Melalui', 'No. transaksi', p]), ...refunds.map(p => ['Retur melalui', 'No. bukti', p])].flatMap(([a, b, p]) => [[a, p.how], ['Tanggal', DLG.spjTgl(p.date)], [b, p.ref]]).filter(b => b[1]).map(b => b.join(': ')).join('\n'),
+  spjJml(t, {n, pays, refunds, kurang}) {
+    const baris = (k, v, cls) => el('tr', null, el('td', null, k), el('td', {class: 'rp ' + (cls || '')}, v)), min = v => '− ' + DLG.spjRp(v);
+    return el('table', {class: 'spj-jml'}, el('tbody', null, baris('Total', DLG.spjRp(n.due + n.retAmt)), n.retAmt ? baris('Retur', min(n.retAmt)) : null, pays.map(p => baris('Dibayar', min(p.amt))), refunds.map(p => baris('Dikembalikan (retur)', '+ ' + DLG.spjRp(p.amt))),
+      baris('Sisa tagihan', kurang > 0 ? DLG.spjRp(kurang) : 'LUNAS', kurang > 0 ? '' : 'spj-lunas')));
+  },
+  // Potongan dan pajak seperti invoice biasa, dengan "Rp" tanpa spasi
+  spjPotongan: t => DLG.inv2Adjust(t).filter(Boolean).map(b => { b.lastChild.textContent = b.lastChild.textContent.replace(/Rp\s/, 'Rp'); return b; }),
+  spjPihak(t, x) {
+    const info = [t.pay === 'credit' ? 'Jatuh tempo: ' + (t.due ? DLG.spjTgl(t.due) : 'Sesuai kesepakatan') : '', t.poNo ? 'No. PO / kontrak: ' + t.poNo : '', t.fpNo ? 'No. faktur pajak: ' + t.fpNo : ''].filter(Boolean).join('\n'), hal = x.subj || t.subject, alamat = [t.custAddr, t.custNpwp ? 'NPWP ' + t.custNpwp : ''].filter(Boolean).join('\n');
+    return el('div', {class: 'spj-pihak'}, el('div', null, el('div', {class: 'spj-lbl'}, 'Ditagihkan kepada'), el('b', null, partyOf(t)), alamat ? [el('br'), el('span', {class: 'spj-kecil'}, alamat)] : null),
+      el('div', null, hal ? [el('div', {class: 'spj-lbl'}, 'Perihal'), hal] : null, info ? el('div', {class: 'spj-kecil'}, info) : null));
+  },
+  spjCatatan(t, x, {n, paidSum, kurang}) {
+    const c = state.company, [label, kata] = DLG.inv2Kata(kurang, paidSum, n), umum = t.desc || c.invoiceNote, kotak = (...isi) => el('div', {class: 'spj-ket spj-kotak'}, isi);
+    return [el('div', {class: 'spj-ket'}, el('b', null, label.trim()), ' ' + kata.toLowerCase()),
+      c.bankInfo && kurang > 0 ? kotak(el('b', null, 'Pembayaran kekurangan ke: '), `${c.bankInfo}\nCantumkan nomor invoice ${t.ref ?? ''} pada berita transfer.`) : null,
+      x.depNote ? kotak(DLG.spjTebal(x.depNote)) : null, umum ? kotak(el('b', null, 'Catatan: '), umum) : null];
+  },
+  spjInvHal({t, x}, i) {
+    const K = DLG.invKeadaan(t), st = DLG.inv2StatusOf(K.kurang, K.paidSum), S = DLG.INV2_STATUS[st], rinci = DLG.spjRinci(t, x), bayar = x.bayar || DLG.spjBayar(K);
+    return el('div', {class: 'spj-hal spj-in' + (DLG.spjNames(x.names || '').length > 1 ? ' spj-padat' : ''), 'data-lembar': 'Invoice', 'data-inv': i},
+      DLG.spjKop('INVOICE', [['No.', el('b', null, t.ref)], ['Tanggal', DLG.spjTgl(t.date)], ['Status', el('span', {class: 'spj-stat ' + (st === 'lunas' ? 'spj-lunas' : 'spj-belum')}, S[0] + S.slice(1).toLowerCase())]], 'invoice'),
+      DLG.spjPihak(t, x),
+      el('table', {class: 'spj-pos'}, el('tbody', null, el('tr', null, el('th', {style: 'width:5%'}, 'No.'), el('th', null, 'Uraian'), el('th', {class: 'rp', style: 'width:22%'}, 'Jumlah')),
+        t.lines.map((l, i) => el('tr', null, el('td', null, i + 1), el('td', null, i ? DLG.inv2Item(l) : x.uraian || DLG.inv2Item(l), (i ? l.note : rinci) ? DLG.spjDet(i ? l.note : rinci, i || (!x.rinci && l.note)) : null), el('td', {class: 'rp'}, DLG.spjRp(l.qty * l.price)))), DLG.spjPotongan(t))),
+      el('div', {class: 'spj-ringkas'}, el('div', null, bayar ? [el('div', {class: 'spj-lbl'}, 'Pembayaran diterima'), DLG.spjDet(bayar, !x.bayar)] : null), DLG.spjJml(t, K)),
+      DLG.spjCatatan(t, x, K),
+      el('div', {class: 'spj-hormat'}, 'Hormat kami,', el('br'), state.company.name || 'Nama Perusahaan', DLG.spjGbr(t.sign), DLG.spjNamaTtd()),
+      DLG.spjKaki());
+  },
+  spjHari: (d, opsi) => (d ? new Date(d + 'T00:00').toLocaleDateString('id-ID', opsi || {weekday: 'long', day: 'numeric', month: 'long', year: 'numeric'}) : ''),
+  spjTitik(jam, kota, bandara, tgl) {
+    const ket = [bandara, DLG.spjHari(tgl, {weekday: 'short', day: 'numeric', month: 'short', year: 'numeric'})].filter(Boolean).join(' · ');
+    return el('div', null, jam ? el('div', {class: 'spj-jam'}, jam) : null, kota ? el('div', null, el('b', null, kota)) : null, ket ? el('div', {class: 'spj-kecil'}, ket) : null);
+  },
+  spjPandu: x => (x.guide || `Ringkasan pemesanan. Tunjukkan e-tiket dari maskapai dan identitas penumpang saat check-in; nama di tiket harus sama dengan identitas.\nDisarankan tiba di bandara paling lambat 90 menit sebelum keberangkatan.\nSemua jam adalah waktu bandara setempat.\nPerubahan jadwal, refund, dan pembatalan mengikuti ketentuan maskapai. Hubungi ${state.company.name || 'kami'} untuk mengurusnya.`).split('\n').filter(b => b.trim()),
+  spjSegmen(t, x) {
+    const nama = t.lines.map(l => itemOf(l.itemId)?.name), rute = x.dep || x.arr || x.org || x.des || x.orgAp || x.desAp;
+    return el('div', {class: 'spj-seg'}, el('div', {class: 'spj-segh'}, el('div', null, el('b', null, x.air || x.flight || nama.find(n => /^tiket\b/i.test(n)) || nama[0]), x.cls ? [' ', el('span', {class: 'spj-kecil'}, '· ' + x.cls)] : null), x.code ? el('div', null, 'Kode booking ', el('span', {class: 'spj-pnr'}, x.code)) : null),
+      rute ? el('div', {class: 'spj-rute'}, DLG.spjTitik(x.dep, x.org, x.orgAp, x.fly), el('div', {class: 'spj-panah'}, '→'), DLG.spjTitik(x.arr, x.des, x.desAp, x.land)) : null);
+  },
+  spjPnp(x) {
+    const nama = DLG.spjNames(x.names || ''), tiket = DLG.spjNames(x.tickets || '', /[,;\n]+/), ket = (x.paxInfo || '').split('\n'), no = x.air?.includes('·') ? x.air.split('·').pop().trim() : '';
+    if (!Math.max(nama.length, tiket.length)) return null;
+    return [el('div', {class: 'spj-lbl'}, 'Detail penumpang'), el('table', {class: 'spj-pnp'}, el('tbody', null, el('tr', null, ['No.', 'Penumpang', (no ? 'Penerbangan & ' : '') + 'No. tiket', x.bag ? 'Fasilitas' : ''].map(k => el('th', null, k))),
+      Array.from({length: Math.max(nama.length, tiket.length)}, (_, i) => el('tr', null, el('td', null, i + 1),
+        el('td', null, el('b', null, (ket[i] ? (nama[i] || '').replace(/\s*\((dewasa|anak|bayi)\)$/i, '') : nama[i] || '').toUpperCase()), ket[i] ? [el('br'), el('span', {class: 'spj-kecil'}, ket[i].trim())] : null),
+        el('td', null, no && tiket[i] ? no + ' · ' : null, el('span', {class: 'spj-tik', 'data-pisah': 1}, tiket[i] || '')), el('td', null, x.bag || '')))))];
+  },
+  spjTikHal({t, x, no}) {
+    const meta = [['Jenis', x.trip], ['Ref.', el('b', null, t.ref)], ['Status', x.stat && el('b', {class: /^terbit/i.test(x.stat) ? 'spj-lunas' : ''}, x.stat)]].filter(b => b[1]);
+    return el('div', {class: 'spj-hal spj-tk', 'data-lembar': 'E-tiket', 'data-inv': no}, DLG.spjKop('E-TIKET', meta, 'tiket'),
+      el('div', {class: 'spj-lbl'}, ['Rincian penerbangan', DLG.spjHari(x.fly)].filter(Boolean).join(' · ')), DLG.spjSegmen(t, x), DLG.spjPnp(x),
+      el('div', {class: 'spj-lbl'}, 'Panduan check-in'), el('ul', {class: 'spj-pandu'}, DLG.spjPandu(x).map(b => el('li', null, b))), DLG.spjKaki());
+  },
+  spjSela: s => s.split('·').map((x, i) => [i ? el('s', null, '·') : null, x]),
+  // Dua gambar bukti transfer per halaman, urut nomor invoice
+  spjTfHal(rows, h, bukti) {
+    const isi = rows.slice().sort((a, b) => cmpText(a.t.ref, b.t.ref)).flatMap(({t}) => (bukti.get(t.id) || []).map(src => ({src, ket: [t.ref, DLG.spjHari(DLG.invPays(t).pop()?.date, {day: 'numeric', month: 'short', year: 'numeric'}), DLG.spjRp(DLG.invNums(t).due)].filter(Boolean).join(' · ')})));
+    return isi.filter((_, i) => !(i % 2)).map((_, i) => el('div', {class: 'spj-hal spj-tf', 'data-lembar': 'Bukti transfer'}, el('div', {class: 'spj-tfj'}, DLG.spjSela(['LAMPIRAN BUKTI TRANSFER', h.no].filter(Boolean).join('  ·  '))),
+      isi.slice(i * 2, i * 2 + 2).map((g, k) => el('div', {class: 'spj-tfg', style: `left:${k ? 104.95 : 14.11}mm`}, DLG.spjSela(g.ket), el('img', {src: g.src, alt: 'Bukti transfer'})))));
+  },
+  // Seluruh halaman paket menurut centang Lampiran; dipakai cetakan dan Excel
+  spjHalaman(rows, h, total, lunas) {
+    const {ada} = DLG.spjTeks(rows, h, lunas), bukti = DLG.spjBukti, tik = rows.map((r, no) => ({...r, no})).filter(({x}) => x.names || x.tickets || x.code || x.air);
+    const tf = ada('Bukti transfer') ? DLG.spjTfHal(rows, h, bukti) : [];
+    return [DLG.spjPage(rows, h, total, lunas), lunas ? DLG.spjKwt(rows, h, total) : null, ...(ada('Invoice') ? rows.map(DLG.spjInvHal) : []), ...tf, ...(ada('E-tiket') ? tik.map(DLG.spjTikHal) : [])].filter(Boolean);
+  },
+  spjPesanTf(list) {
+    if (!DLG.spjTransfer(list)) return 'Bukti transfer tidak dicentang di cetakan: ada invoice yang belum dibayar atau dibayar lewat akun selain bank/rekening.';
+    return list.every(t => DLG.spjBukti.get(t.id)?.length) ? '' : 'Gambar bukti transfer belum dipilih untuk semua invoice; lampirkan sendiri yang belum ada.';
+  },
+  // Alur bersama cetak dan Excel: periksa, simpan isian, buat hasil, lalu beri tahu yang tidak lengkap
+  spjBuat(hasil, kata) {
     const list = DLG.spjPicked();
     if (!list.length) return toast('Pilih minimal satu invoice.');
+    if (DLG.spjMuat.size) { // tunggu gambar; batal bila dialog sempat ditutup atau ada gambar yang rusak
+      let tutup = false;
+      $('spjDialog').addEventListener('close', () => { tutup = true; }, {once: true});
+      return Promise.all(DLG.spjMuat.values()).then(baik => !tutup && baik.every(Boolean) && DLG.spjBuat(hasil, kata));
+    }
     const rows = DLG.spjRead(list), h = rows[0].x, total = rows.reduce((s, r) => s + DLG.invNums(r.t).due, 0), c = state.company, pesan = [], salah = DLG.spjCek(rows);
     if (salah) return toast(salah);
     const lunas = DLG.spjLunas(list);
     DLG.spjStore(rows);
     $('spjDialog').close();
-    $('printArea').replaceChildren(el('div', {class: 'inv2 spj'}, DLG.spjPage(rows, h, total, lunas), lunas ? DLG.spjKwt(rows, h, total) : null));
-    document.body.classList.add('print-voucher');
-    if (!lunas) pesan.push('Masih ada invoice belum lunas: Kuitansi tidak dicetak.');
-    if (h.att?.includes('Bukti transfer') && !DLG.spjTransfer(list)) pesan.push('Bukti transfer tidak dicentang di cetakan: ada invoice yang belum dibayar atau dibayar lewat akun selain bank/rekening.');
+    if (!lunas) pesan.push('Masih ada invoice belum lunas: Kuitansi tidak ' + kata + '.');
+    if (h.att?.includes('Bukti transfer')) pesan.push(DLG.spjPesanTf(list));
     if (!list.every(DLG.spjBisaSimpan)) pesan.push('Isian tidak disimpan (periode sudah ditutup atau invoice buatan orang lain)' + (h.no ? '.' : '; nomor SPJ diisi tangan.'));
     if (h.sign && !(LOGO_RE.test(c.signImg || '') && LOGO_RE.test(c.stampImg || ''))) pesan.push('Tanda tangan/stempel belum lengkap diunggah di Atur.');
-    if (pesan.length) toast(pesan.join(' '));
-    Promise.all([...$('printArea').querySelectorAll('img')].map(i => i.decode().catch(() => {}))).finally(() => window.print());
+    if (pesan.some(Boolean)) toast(pesan.filter(Boolean).join(' '));
+    return hasil(rows, h, total, lunas);
   },
+  spjPrint: () => DLG.spjBuat((rows, h, total, lunas) => {
+    $('printArea').replaceChildren(el('div', {class: 'spj'}, DLG.spjHalaman(rows, h, total, lunas)));
+    document.body.classList.add('print-voucher');
+    Promise.all([...$('printArea').querySelectorAll('img')].map(i => i.decode().catch(() => {}))).finally(() => window.print());
+  }, 'dicetak'),
+  // Nama file tanpa tanda yang ditolak Windows
+  spjExcel: () => DLG.spjBuat(async (rows, h, total, lunas) => {
+    try {
+      const nama = `${h.no || 'SPJ'} ${h.to || rows[0].t.party}`.replace(/[\\/:*?"<>|\u0000-\u001f]+/g, '-').slice(0, 100).trim();
+      return await download(await XL.spjBuku(rows, h, total, lunas), nama + '.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    } catch (err) { console.error(err); toast('File Excel gagal dibuat: ' + err.message); }
+  }, 'dibuat'),
 });
 $('btnSpj').onclick = () => DLG.spjOpen();
 $('spjCust').onchange = () => DLG.spjGanti();
 $('spjList').onchange = () => DLG.spjFieldsFill();
 $('btnCancelSpj').onclick = () => $('spjDialog').close();
+$('btnSpjXlsx').onclick = () => DLG.spjExcel();
 $('spjForm').onsubmit = e => { e.preventDefault(); DLG.spjPrint(); };
 
 /* ---------- Karyawan & penggajian ----------

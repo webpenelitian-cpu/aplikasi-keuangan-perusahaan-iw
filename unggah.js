@@ -16,7 +16,7 @@ function zipStore(files) {
   const enc = new TextEncoder(), parts = [], central = []; let offset = 0;
   const head = (sig, n) => { const v = new DataView(new ArrayBuffer(n)); v.setUint32(0, sig, true); return v; };
   for (const [name, text] of files) {
-    const nm = enc.encode(name), data = enc.encode(text), crc = crc32(data);
+    const nm = enc.encode(name), data = text instanceof Uint8Array ? text : enc.encode(text), crc = crc32(data);
     const common = (v, p) => { v.setUint16(p, 20, true); v.setUint16(p + 2, 0x0800, true); v.setUint16(p + 4, 0, true); v.setUint16(p + 6, 0, true); v.setUint16(p + 8, 0x5A21, true); v.setUint32(p + 10, crc, true); v.setUint32(p + 14, data.length, true); v.setUint32(p + 18, data.length, true); v.setUint16(p + 22, nm.length, true); };
     const l = head(0x04034b50, 30); common(l, 4);
     const c = head(0x02014b50, 46); c.setUint16(4, 20, true); common(c, 6); c.setUint32(42, offset, true);
@@ -514,6 +514,395 @@ function templateFiles(key) {
     ['xl/styles.xml', XL_STYLES], ['xl/worksheets/sheet1.xml', data], ['xl/worksheets/sheet2.xml', sheet2], ['xl/worksheets/sheet3.xml', sheet3]];
 }
 const templateBytes = key => zipStore(templateFiles(key));
+
+/* ---------- Ekspor paket SPJ ke Excel ----------
+   Teks sama dengan cetakan; lembar surat merujuk ke lembar Data. Jumlah baris mengikuti invoice dan penumpang. */
+Object.assign(XL, {
+  // Satu sel: angka, teks (inlineStr, jadi "=..." tetap teks), rumus {f, v} beserta hasilnya, atau {bagian}: potongan teks bergaya sendiri
+  sel(ref, v, s) {
+    if (v?.bagian) return `<c r="${ref}" s="${s}" t="inlineStr"><is>${v.bagian.map(({teks, g}) => `<r><rPr>${g.b ? '<b/>' : ''}${g.i ? '<i/>' : ''}<sz val="${g.sz}"/><color rgb="FF${g.warna}"/><rFont val="${g.huruf || 'Segoe UI'}"/></rPr><t xml:space="preserve">${xe(teks)}</t></r>`).join('')}</is></c>`;
+    if (v?.f) return typeof v.v === 'number' ? `<c r="${ref}" s="${s}"><f>${xe(v.f)}</f><v>${v.v}</v></c>` : `<c r="${ref}" s="${s}" t="str"><f>${xe(v.f)}</f><v>${xe(v.v)}</v></c>`;
+    if (v === '' || v == null) return `<c r="${ref}" s="${s}"/>`;
+    return typeof v === 'number' ? `<c r="${ref}" s="${s}"><v>${v}</v></c>` : `<c r="${ref}" s="${s}" t="inlineStr"><is><t xml:space="preserve">${xe(v)}</t></is></c>`;
+  },
+  // Perkiraan lebar teks: huruf kapital lebih lebar, tanda baca dan huruf tipis lebih sempit
+  lebar: t => Array.from(t).reduce((x, c) => x + (/[\s.,:;·'()ijlIJ-]/.test(c) ? 0.55 : /[MW%]/.test(c) ? 1.6 : /\p{Lu}/u.test(c) ? 1.27 : 1), 0),
+  // Jumlah baris setelah pemenggalan per kata (spasi tak terputus tidak dipenggal)
+  baris(t, muat) {
+    let n = 1, isi = 0;
+    for (const kata of t.split(' ')) {
+      const w = XL.lebar(kata);
+      if (isi && isi + 0.55 + w > muat) { n++; isi = 0; }
+      n += Math.max(0, Math.ceil(w / muat) - 1); isi += (isi ? 0.55 : 0) + w;
+    }
+    return n;
+  },
+  // Buku kerja kecil: gaya didaftarkan saat dipakai
+  buku() {
+    const fonts = [], fills = ['<fill><patternFill patternType="none"/></fill>', '<fill><patternFill patternType="gray125"/></fill>'], borders = [], xfs = [];
+    const id = (list, x) => { const i = list.indexOf(x); return i < 0 ? list.push(x) - 1 : i; };
+    const gaya = (g = {}) => {
+      const sisi = n => (g[n] ? `<${n} style="${g[n][0]}"><color rgb="FF${g[n][1]}"/></${n}>` : `<${n}/>`);
+      const f = id(fonts, `<font>${g.b ? '<b/>' : ''}${g.i ? '<i/>' : ''}${g.u ? '<u/>' : ''}<sz val="${g.sz || 10}"/><color rgb="FF${g.warna || '222222'}"/><name val="${g.huruf || 'Segoe UI'}"/></font>`);
+      const l = g.isi ? id(fills, `<fill><patternFill patternType="solid"><fgColor rgb="FF${g.isi}"/></patternFill></fill>`) : 0;
+      const b = id(borders, `<border>${['left', 'right', 'top', 'bottom'].map(sisi).join('')}<diagonal/></border>`);
+      return id(xfs, `<xf numFmtId="${g.fmt || 0}" fontId="${f}" fillId="${l}" borderId="${b}" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="${g.rata || 'left'}" vertical="${g.tegak || 'top'}" ${g.lurus ? '' : 'wrapText="1"'}${g.indent ? ` indent="${g.indent}"` : ''}/></xf>`);
+    };
+    gaya({sz: 11}); // huruf dasar buku: Segoe UI 11 membuat ukuran cetak Excel mendekati 1:1
+    const daftar = (tag, xs) => `<${tag} count="${xs.length}">${xs.join('')}</${tag}>`;
+    return {gaya, lembar: [], styles: () => '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+      + '<numFmts count="1"><numFmt numFmtId="164" formatCode="&quot;Rp&quot;#,##0;&quot;− Rp&quot;#,##0"/></numFmts>' + daftar('fonts', fonts) + daftar('fills', fills) + daftar('borders', borders)
+      + '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' + daftar('cellXfs', xfs)
+      + '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>'};
+  },
+  // Satu lembar: isi(baris, kolomAwal, kolomAkhir, nilai, gaya); tinggi baris dihitung dari panjang teks
+  lembar(buku, name, cols, opsi = {}) {
+    const rows = [], merges = [], gambar = [];
+    const s = {name, cols, rows, merges, gambar, ...opsi,
+      isi(r, a, b, v, g) {
+        const n = buku.gaya(g), row = rows[r] ||= {sel: [], ht: 0}, teks = String((v?.f ? v.v : v) ?? '');
+        for (let c = a; c <= b; c++) row.sel[c] = XL.sel(colName(c) + r, c === a ? v : '', n);
+        if (b > a) merges.push(`${colName(a)}${r}:${colName(b)}${r}`);
+        const sz = g?.sz || 10, muat = Math.max(1, cols.slice(a, b + 1).reduce((x, y) => x + y, 0) * 9.9 / sz * (g?.b ? 0.92 : 1));
+        const baris = teks.split('\n').reduce((x, y) => x + XL.baris(y, muat), 0);
+        row.ht = Math.max(row.ht, g?.min || 0, Math.min(409, baris * (Math.ceil(sz * 1.774) + 0.5) * 0.75 + 2.5));
+      },
+      tinggi(r, ht) { (rows[r] ||= {sel: [], ht: 0}).ht = ht; }};
+    buku.lembar.push(s);
+    return s;
+  },
+  // Surat tegak muat satu halaman selama skalanya masih terbaca (≥ 80%: 980 pt); lebih panjang dari itu ditambah halaman
+  lembarXml(s, i) {
+    const hal = s.mendatar ? 0 : Math.max(1, Math.ceil(s.rows.reduce((x, y) => x + y.ht, 0) / 980));
+    const NS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet ${NS}>${s.tata ? '' : '<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>'}`
+      + `<dimension ref="A1:${colName(s.cols.length - 1)}${s.rows.length - 1}"/><sheetViews><sheetView showGridLines="0"${i ? '' : ' tabSelected="1"'} workbookViewId="0"/></sheetViews><sheetFormatPr defaultRowHeight="15"/>`
+      + `<cols>${s.cols.map((w, c) => `<col min="${c + 1}" max="${c + 1}" width="${w * 7 / 8}" customWidth="1"/>`).join('')}</cols>`
+      + `<sheetData>${s.rows.map((x, r) => `<row r="${r}" ht="${x.ht.toFixed(2)}" customHeight="1">${x.sel.join('')}</row>`).join('')}</sheetData>`
+      + (s.merges.length ? `<mergeCells count="${s.merges.length}">${s.merges.map(m => `<mergeCell ref="${m}"/>`).join('')}</mergeCells>` : '')
+      + (s.tata ? '<pageMargins left="0.245" right="0" top="0.25" bottom="0.1" header="0" footer="0"/><pageSetup paperSize="9" scale="100" orientation="portrait"/>' + (s.pisah.length ? `<rowBreaks count="${s.pisah.length}" manualBreakCount="${s.pisah.length}">${s.pisah.map(r => `<brk id="${r}" max="16383" man="1"/>`).join('')}</rowBreaks>` : '')
+        : `<printOptions horizontalCentered="1"/><pageMargins left="0.4" right="0.4" top="0.4" bottom="0.4" header="0.2" footer="0.2"/><pageSetup paperSize="9" fitToWidth="1" fitToHeight="${hal}" orientation="${s.mendatar ? 'landscape' : 'portrait'}"/>`)
+      + `${s.gambar.length ? '<drawing r:id="rId1"/>' : ''}</worksheet>`;
+  },
+  // Gambar {png, alt, r, c, dx, dy, w, h} dalam piksel, ditambatkan ke satu sel
+  gambarXml(s) {
+    const px = v => Math.round(v * 9525);
+    const pic = (g, i) => `<xdr:oneCellAnchor><xdr:from><xdr:col>${g.c}</xdr:col><xdr:colOff>${px(g.dx)}</xdr:colOff><xdr:row>${g.r - 1}</xdr:row><xdr:rowOff>${px(g.dy)}</xdr:rowOff></xdr:from><xdr:ext cx="${px(g.w)}" cy="${px(g.h)}"/>`
+      + `<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="${i + 2}" name="${xe(g.alt)}" descr="${xe(g.alt)}"/><xdr:cNvPicPr><a:picLocks noChangeAspect="1"/></xdr:cNvPicPr></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="rId${i + 1}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>`
+      + `<xdr:spPr><a:xfrm${g.putar ? ` rot="${Math.round(((g.putar % 360) + 360) % 360 * 60000)}"` : ''}><a:off x="0" y="0"/><a:ext cx="${px(g.w)}" cy="${px(g.h)}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:oneCellAnchor>`;
+    return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+      + s.gambar.map(pic).join('') + '</xdr:wsDr>';
+  },
+  // Berkas .xlsx utuh; gambar yang sama disimpan sekali
+  bukuBytes(buku) {
+    const X = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>', R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships', P = 'application/vnd.openxmlformats-officedocument.spreadsheetml';
+    const rels = xs => `${X}<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${xs.map(([t, target], i) => `<Relationship Id="rId${i + 1}" Type="${R}/${t}" Target="${target}"/>`).join('')}</Relationships>`;
+    const bagian = (path, jenis) => `<Override PartName="/xl/${path}" ContentType="${jenis}"/>`;
+    const L = buku.lembar, media = [...new Set(L.flatMap(s => s.gambar.map(g => g.png)))], berGambar = L.filter(s => s.gambar.length);
+    return zipStore([
+      ['[Content_Types].xml', `${X}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/>`
+        + bagian('workbook.xml', P + '.sheet.main+xml') + L.map((s, i) => bagian(`worksheets/sheet${i + 1}.xml`, P + '.worksheet+xml')).join('')
+        + berGambar.map((s, i) => bagian(`drawings/drawing${i + 1}.xml`, 'application/vnd.openxmlformats-officedocument.drawing+xml')).join('') + bagian('styles.xml', P + '.styles+xml') + '</Types>'],
+      ['_rels/.rels', rels([['officeDocument', 'xl/workbook.xml']])],
+      ['xl/workbook.xml', `${X}<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="${R}"><sheets>${L.map((s, i) => `<sheet name="${xe(s.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('')}</sheets>`
+        + `<definedNames>${L.map((s, i) => `<definedName name="_xlnm.Print_Area" localSheetId="${i}">'${xe(s.name)}'!$A$1:$${colName(s.cols.length - 1)}$${s.rows.length - 1}</definedName>`).join('')}</definedNames></workbook>`],
+      ['xl/_rels/workbook.xml.rels', rels([...L.map((s, i) => ['worksheet', `worksheets/sheet${i + 1}.xml`]), ['styles', 'styles.xml']])],
+      ['xl/styles.xml', buku.styles()],
+      ...L.map((s, i) => [`xl/worksheets/sheet${i + 1}.xml`, XL.lembarXml(s, i)]),
+      ...berGambar.flatMap((s, i) => [
+        [`xl/worksheets/_rels/sheet${L.indexOf(s) + 1}.xml.rels`, rels([['drawing', `../drawings/drawing${i + 1}.xml`]])],
+        [`xl/drawings/drawing${i + 1}.xml`, XL.gambarXml(s)],
+        [`xl/drawings/_rels/drawing${i + 1}.xml.rels`, rels(s.gambar.map(g => ['image', `../media/image${media.indexOf(g.png) + 1}.png`]))]]),
+      ...media.map((m, i) => [`xl/media/image${i + 1}.png`, m])]);
+  },
+  // Gambar profil (PNG/JPEG/WebP) menjadi PNG, supaya terbuka di semua versi Excel
+  async png(src) {
+    if (!LOGO_RE.test(src || '')) return null;
+    const img = new Image(); img.src = src; await img.decode();
+    const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight; c.getContext('2d').drawImage(img, 0, 0);
+    const blob = await new Promise(ok => { c.toBlob(ok, 'image/png'); });
+    return {png: new Uint8Array(await blob.arrayBuffer()), rasio: c.width / c.height};
+  },
+});
+// Isi lembar paket SPJ (P-0326)
+Object.assign(XL, {
+  SPJ_GAYA: {
+    kecil: {sz: 8.5, warna: '666666'}, isi: {sz: 10}, tebal: {sz: 10, b: 1}, thData: {sz: 9, b: 1, warna: '142E70', bottom: ['medium', '142E70']},
+    kuning: {sz: 10, isi: 'FFF7D6', bottom: ['thin', 'D9D9D9']}, tetap: {sz: 10, isi: 'F2F2F2', bottom: ['thin', 'D9D9D9']},
+  },
+  // Rujukan ke lembar Data; sel kosong tetap kosong (bukan 0)
+  spjRef: (sel, v) => (typeof v === 'number' ? {f: `Data!${sel}`, v} : {f: `IF(Data!${sel}="","",Data!${sel})`, v: v || ''}),
+  // Lembar Data: isian surat, tabel invoice, tabel penumpang. Mengembalikan alamat selnya
+  spjData(buku, rows, h, total, lunas) {
+    const G = XL.SPJ_GAYA, s = XL.lembar(buku, 'Data', [2, 38, 34, 20, 18, 16, 14, 26, 14, 24, 12, 24, 24], {mendatar: true}), at = {}, tgl = v => (v ? DLG.spjTgl(v) : '');
+    s.isi(1, 1, 12, 'DATA PAKET SPJ', {sz: 14, b: 1, warna: '142E70'});
+    s.isi(2, 1, 12, 'Sel kuning boleh diubah; lembar lain mengikuti. Sel abu-abu berasal dari invoice di aplikasi: ubah di aplikasi lalu unduh lagi.', G.kecil);
+    let r = 4;
+    const f = (k, label, v, g = G.kuning) => { s.isi(r, 1, 1, label, G.isi); s.isi(r, 2, 4, v, g); at[k] = {sel: `$C$${r}`, v}; r++; };
+    f('no', 'No. SPJ', h.no, G.tetap); f('kwt', 'No. kuitansi', h.no && lunas ? h.no.replace('SPJ', 'KWT') : '', G.tetap); f('date', 'Tanggal SPJ / kuitansi', tgl(h.date));
+    f('to', 'Kepada (instansi)', h.to); f('addr', 'Alamat', h.addr); f('person', 'Pelaksana', h.person); f('nip', 'NIP/NIK', h.nip); f('dest', 'Tujuan perjalanan dinas', h.dest);
+    f('range', 'Tanggal berangkat – kembali', DLG.spjRentang(h)); f('basis', 'Dasar (Surat Tugas/SPT No. & tgl)', h.basis);
+    f('from', 'Telah terima dari (kuitansi)', h.to || rows[0].t.party); f('forText', 'Untuk pembayaran (kuitansi)', DLG.spjUntuk(rows, h)); f('place', 'Tempat terbit kuitansi', h.place);
+    f('refs', 'No. invoice', DLG.spjRefs(rows), G.tetap); f('status', 'Status', lunas ? 'LUNAS' : 'BELUM LUNAS', G.tetap); f('kata', 'Terbilang', DLG.spjKata(total), G.tetap);
+    r++;
+    const K = [['ref', 'No. invoice'], ['flight', 'Penerbangan / uraian'], ['date', 'Tanggal invoice'], ['pax', 'Penumpang'], ['due', 'Total (Rp)'], ['code', 'Kode booking'], ['air', 'Maskapai · nomor'], ['dep', 'Jam berangkat'], ['org', 'Kota asal'], ['arr', 'Jam tiba'], ['des', 'Kota tujuan'], ['bag', 'Fasilitas / bagasi']], tetap = {ref: 1, date: 1, pax: 1, due: 1, air: 1};
+    K.forEach(([, x], c) => s.isi(r, c + 1, c + 1, x, G.thData));
+    const awal = ++r;
+    at.inv = rows.map(({t, x}) => {
+      const o = {...x, ref: t.ref, flight: x.flight || DLG.spjPos(t)[0] || '', date: DLG.spjTgl(t.date), due: DLG.invNums(t).due};
+      const sel = K.map(([k], c) => { s.isi(r, c + 1, c + 1, o[k] || '', k === 'due' ? {...G.tetap, fmt: 3, rata: 'right'} : tetap[k] || (k === 'flight' && !x.flight) ? G.tetap : G.kuning); return [k, {sel: `$${colName(c + 1)}$${r}`, v: o[k] || ''}]; });
+      r++;
+      return Object.fromEntries(sel);
+    });
+    s.isi(r, 1, 4, 'Total', G.tebal);
+    s.isi(r, 5, 5, {f: `SUM(F${awal}:F${r - 1})`, v: total}, {...G.tebal, fmt: 3, rata: 'right'});
+    at.total = {sel: `$F$${r}`, v: total};
+    r += 2;
+    ['No. invoice', 'Nama penumpang', 'No. e-tiket'].forEach((x, c) => s.isi(r, c + 1, c + 1, x, G.thData));
+    r++;
+    at.pax = rows.map(({t, x}) => {
+      const nama = DLG.spjNames(x.names || ''), tiket = DLG.spjNames(x.tickets || '', /[,;\n]+/);
+      return Array.from({length: Math.max(nama.length, tiket.length)}, (_, i) => {
+        s.isi(r, 1, 1, t.ref, G.tetap); s.isi(r, 2, 2, nama[i], G.kuning); s.isi(r, 3, 3, tiket[i], G.kuning);
+        return {nama: {sel: `$C$${r}`, v: nama[i] || ''}, tiket: {sel: `$D$${r++}`, v: tiket[i] || ''}};
+      });
+    });
+    return at;
+  },
+  // Beberapa sel Data dalam satu sel; sel yang kosong dilewati bersama pemisahnya. utuh: spasi dalam nama tak terputus
+  spjGabung(xs, pisah, utuh) {
+    const P = pisah === '\n' ? 'CHAR(10)' : `"${pisah}"`, isi = p => (utuh ? `SUBSTITUTE(Data!${p.sel}," ","\u00a0")` : 'Data!' + p.sel);
+    return {f: `MID(${xs.map(p => `IF(Data!${p.sel}="","",${P}&${isi(p)})`).join('&')},${pisah.length + 1},9999)`, v: xs.map(p => (utuh ? p.v.replace(/ /g, '\u00a0') : p.v)).filter(Boolean).join(pisah)};
+  },
+  // ----- Lembar surat dibaca dari tata letak cetakan, jadi posisi, huruf, dan garisnya sama -----
+  // Jarak (px) dari tepi atas / bawah sel ke garis dasar huruf menurut ukuran huruf (pt); diukur dari cetakan Excel
+  HURUF: {8: [12.6, 5.3], 8.5: [12.9, 5.5], 8.8: [14.2, 5.8], 9: [14.6, 6.2], 9.5: [14.4, 6.7], 10: [15.4, 7.2], 10.5: [16, 7.6], 11: [16.1, 8], 12: [18, 8.1], 12.5: [18.4, 8.6], 18: [26.7, 11.2], 22: [33.1, 13.4], 24: [35.2, 14.5]},
+  hex: w => (w.match(/[\d.]+/g) || []).slice(0, 3).map(x => (+x).toString(16).padStart(2, '0')).join('').toUpperCase(),
+  tampakWarna: w => !/, 0\)$|transparent/.test(w),
+  // Halaman cetak disusun di bingkai tersembunyi dengan gaya cetak yang sama
+  async bingkai(hal) {
+    const f = el('iframe', {title: 'Tata letak SPJ', srcdoc: '<!DOCTYPE html>', 'aria-hidden': 'true', tabindex: '-1', style: 'position:fixed;left:-9999px;top:0;width:900px;height:1200px;border:0;visibility:hidden'});
+    await new Promise(ok => { f.onload = ok; document.body.append(f); }); // <!DOCTYPE html>: tanpa mode lama peramban
+    const d = f.contentDocument, gaya = d.createElement('style'), isi = d.createElement('div');
+    gaya.textContent = [...document.querySelectorAll('style[media=print]')].map(x => x.textContent.replace(/@media print/g, '@media all')).join('') + 'html,body{margin:0;background:none}.spj{text-rendering:geometricPrecision;width:793.7px}.spj-hal{position:absolute;left:68px;top:37px}.spj-in{left:68.03px;top:68.03px;width:657.64px!important}.spj-tf{left:0;top:0;width:793.7px!important}';
+    d.head.append(gaya); isi.className = 'spj'; isi.append(...hal); d.body.append(isi);
+    await Promise.all([...d.images].map(x => x.decode().catch(() => {})));
+    return f;
+  },
+  // Potongan teks per baris layar dari satu simpul teks
+  tataTeks(n, T) {
+    const p = n.parentElement, C = p.ownerDocument.defaultView.getComputedStyle(p), px = parseFloat(C.fontSize), arial = /^Arial/.test(C.fontFamily), W = p.ownerDocument.createRange(), hasil = [];
+    let akhir = null;
+    for (const m of n.data.matchAll(/[^\s\u00a0]+[ \u00a0]*/g)) {
+      W.setStart(n, m.index); W.setEnd(n, m.index + m[0].trimEnd().length);
+      const r = W.getClientRects()[0]; if (!r) continue;
+      const kata = C.textTransform === 'uppercase' ? m[0].toUpperCase() : m[0];
+      if (akhir && Math.abs(akhir.top - r.top) < 2) { akhir.teks += kata; akhir.kata.push([kata, r.left]); akhir.x1 = r.right; continue; }
+      akhir = {teks: kata, kata: [[kata, r.left]], top: r.top, x0: r.left, x1: r.right, b: Math.round(r.top + Math.round(px * (arial ? 0.905 : 1.079)))}; hasil.push(akhir);
+    }
+    const w = +C.fontWeight, g = {sz: Math.round(px * 7.5) / 10, warna: XL.hex(C.color), b: w > 600 ? 1 : 0, i: C.fontStyle === 'italic' ? 1 : 0, huruf: arial ? 'Arial' : w === 600 ? 'Segoe UI Semibold' : '', u: p.closest('.spj-nama') ? 1 : 0}, renggang = parseFloat(C.letterSpacing) || 0;
+    hasil.forEach(x => T.teks.push({...x, g, p, renggang}));
+  },
+  // Garis tepi dan warna latar satu elemen; garis tegak utuh digambar sebagai kolom berwarna, karena Excel kerap tidak mencetak garis tepi tegak di samping kolom sempit
+  tataKotak(e, C, T) {
+    const r = e.getBoundingClientRect(), k = {x0: Math.round(r.left), x1: Math.round(r.right), y0: Math.round(r.top), y1: Math.round(r.bottom)}, lipat = C.borderCollapse === 'collapse' && /^T[DH]$/.test(e.tagName);
+    if (XL.tampakWarna(C.backgroundColor)) T.isi.push({...k, warna: XL.hex(C.backgroundColor)});
+    for (const s of ['Top', 'Right', 'Bottom', 'Left']) {
+      const w = parseFloat(C[`border${s}Width`]), jenis = C[`border${s}Style`], warna = XL.hex(C[`border${s}Color`]);
+      if (!w || jenis === 'none') continue;
+      const tepi = {Top: 'y0', Bottom: 'y1', Left: 'x0', Right: 'x1'}[s], di = Math.round(k[tepi] - (/^[BR]/.test(s) && !lipat ? w : 0));
+      if (/^[LR]/.test(s) && jenis === 'solid') T.isi.push({...k, x0: di, x1: di + Math.max(1, Math.round(w)), warna, tegak: true});
+      else T.garis.push({...k, x1: k.x1 - (jenis === 'solid' ? 0 : 1), datar: /^[TB]/.test(s), di, gaya: jenis === 'solid' ? (w >= 2 ? 'medium' : 'thin') : jenis, warna});
+    }
+  },
+  tataGambar(e, C, T) {
+    const r = e.getBoundingClientRect(), k = Math.min(e.offsetWidth / e.naturalWidth, e.offsetHeight / e.naturalHeight), w = e.naturalWidth * k, h = e.naturalHeight * k, putar = +(e.className === 'inv2-stempel' && -8);
+    T.gambar.push({src: e.src, alt: e.alt, w, h, putar, x: (r.left + r.right - w) / 2, y: (r.top + r.bottom - h) / 2, z: +C.zIndex || 0});
+  },
+  tata(hal) {
+    const T = {teks: [], garis: [], isi: [], gambar: [], utuh: []}, W = hal.ownerDocument.defaultView;
+    for (const e of [hal, ...hal.querySelectorAll('*')]) {
+      const C = W.getComputedStyle(e);
+      if (e.tagName === 'IMG') XL.tataGambar(e, C, T); else XL.tataKotak(e, C, T);
+      if (/avoid/.test(C.breakInside)) { const r = e.getBoundingClientRect(); T.utuh.push({y0: r.top, y1: r.bottom}); }
+      if (e.className === 'spj-tfj') { const r = e.getBoundingClientRect(); T.garis.push({x0: Math.round(r.left), x1: Math.round(r.right), datar: true, di: Math.round(r.bottom) - 1, gaya: 'thin', warna: 'C7962B'}); } // garis judul bukti transfer (::after)
+      if (e.tagName === 'LI') { const r = e.getBoundingClientRect(); T.teks.push({teks: '•', kata: [['•', 0]], x0: r.left - 15.5, x1: r.left - 11, b: Math.round(r.top + 14), g: {sz: 8.8, warna: '444444'}, p: e}); }
+      // Isian kosong tetap punya sel supaya terisi dari lembar Data
+      if (e.dataset.isi && !e.textContent.trim()) { const r = e.getBoundingClientRect(); T.teks.push({teks: '', kata: [], x0: r.left, x1: r.left + 9, b: Math.round(r.bottom) - 7, g: {sz: 10, warna: XL.hex(C.color)}, p: e}); }
+    }
+    // Urutan dokumen, supaya potongan bergaya campur di satu baris tetap berurutan
+    const jalan = hal.ownerDocument.createTreeWalker(hal, 4); while (jalan.nextNode()) XL.tataTeks(jalan.currentNode, T);
+    T.gambar.sort((a, b) => a.z - b.z);
+    T.y1 = Math.ceil(Math.max(...T.teks.map(x => x.b + 9), ...T.isi.map(k => k.y1), ...T.gambar.map(k => k.y + k.h)));
+    return T;
+  },
+  // Potongan yang bersambung di baris yang sama menjadi satu sel; isian Data yang berbaris-baris menjadi satu sel
+  tataSel(T) {
+    const sel = [], W = T.teks[0]?.p.ownerDocument.defaultView;
+    for (const x of T.teks) {
+      const isi = x.p.closest('[data-isi]'), a = sel[sel.length - 1], g = x.g;
+      if (isi && a?.isi === isi) { a.x1 = Math.max(a.x1, x.x1); a.bawah = x.b; a.bagian.push(x); continue; }
+      if (a && !isi && !x.p.dataset.pisah && Math.abs(a.b - x.b) < 2 && x.x0 >= a.x1 - 1 && x.x0 - a.x1 < 6) { if (x.x0 - a.x1 > 1.5 && !/\s$/.test(a.bagian[a.bagian.length - 1].teks)) { const k = a.bagian[a.bagian.length - 1]; k.teks += ' '; k.kata[k.kata.length - 1][0] += ' '; } a.bagian.push(x); a.x1 = x.x1; a.g = a.g.sz < g.sz ? g : a.g; continue; }
+      let blok = x.p; while (/^inline$/.test(W.getComputedStyle(blok).display)) blok = blok.parentElement;
+      const C = W.getComputedStyle(blok), r = blok.getBoundingClientRect(), rata = {center: 'center', right: 'right', end: 'right'}[C.textAlign] || 'left';
+      sel.push({isi, b: x.b, bawah: x.b, x0: x.x0, x1: x.x1, g, rata, r0: r.left, r1: r.right, bagian: [x], inv: x.p.closest('[data-inv]')?.dataset.inv});
+    }
+    return sel;
+  },
+  // Batas kolom/baris: nilai yang berjarak ≤ dekat (px) dari batas yang ada memakai batas itu
+  batas(xs, garis = []) {
+    const B = xs.sort((a, b) => a - b).reduce((o, x) => { if (!o.length || x - o[o.length - 1] >= 1) o.push(x); return o; }, []);
+    const XY = {B, taruh(v, dekat = 0.6) {
+      const i = B.findIndex(x => Math.abs(x - v) <= dekat); if (i >= 0) return B[i];
+      const mepet = garis.find(x => Math.abs(x - Math.round(v)) < 1.5), n = mepet === undefined ? Math.round(v) : mepet + (v > mepet ? 2 : -2);
+      if (B.includes(n)) return n;
+      const j = B.findIndex(x => x > n); if (j < 0) B.push(n); else B.splice(j, 0, n);
+      return n;
+    }, no: v => XY.B.reduce((n, x, i) => (Math.abs(x - v) < Math.abs(XY.B[n] - v) ? i : n), 0)};
+    return XY;
+  },
+  // Tepi atas dan perataan tegak satu sel; bila ada garis di antara tepi atas dan huruf, dipakai perataan bawah atau tengah
+  tataTegak(c, Y, tetap) {
+    const px = c.g.sz * 4 / 3, [a, d] = XL.HURUF[c.g.sz] || [px * 1.07, px * 0.5], arial = c.g.huruf === 'Arial' ? px * 0.14 : 0, atas = c.b - a + arial - (n => (n > 1 ? n - 0.4 : 0))(new Set(c.bagian.map(x => x.b)).size); // sel berbaris-baris: jarak baris Excel ±2px lebih besar, dibagi rata
+    const kena = tetap.filter(k => k.x0 < c.x1 && k.x1 > c.x0).map(k => k.y), halang = Math.max(...kena.filter(y => y > atas + 1.5 && y < c.b)), alas = Math.min(...kena.filter(y => y >= c.bawah + 1));
+    if (halang < 0) return Object.assign(c, {y0: Y.taruh(atas), alas, tegak: 'top', perlu: c.bawah + px * 0.24});
+    if (alas < c.b + d - 1) return Object.assign(c, {y0: halang, alas, tegak: 'center', perlu: alas});
+    return Object.assign(c, {y0: halang, y1: Y.taruh(c.b + d), tegak: 'bottom', perlu: c.b + d - 1});
+  },
+  tataDatar(c, X, sel, T) {
+    const px = c.g.sz * 4 / 3, kiri = c.x0 - 1 + (c.v?.bagian ? (c.bagian[0].g.i ? -0.3 : 0.3) : c.isi ? 0.2 : c.v?.f ? -0.4 : 0) - px * 0.136, kanan = c.x1 - (c.bagian[c.bagian.length - 1].renggang || 0) + 0.3 + px * 0.14, sebaris = sel.filter(o => o !== c && o.y0 < c.y1 && o.y1 > c.y0);
+    // Garis tegak dan tepi kotak di baris yang sama tidak boleh tertutup sel ini
+    const tepi = [...T.garis.filter(k => !k.datar).map(k => ({...k, x: k.di})), ...T.isi.flatMap(k => [{...k, x: k.x0}, {...k, x: k.x1}])].filter(k => k.y0 < c.y1 && k.y1 > c.y0).map(k => k.x);
+    if (c.rata === 'center') return Object.assign(c, {c0: X.taruh(Math.max(c.r0, ...tepi.filter(x => x <= c.x0))), c1: X.taruh(Math.min(c.r1, ...tepi.filter(x => x >= c.x1)))});
+    if (c.rata === 'left') {
+      const batas = Math.min(...sebaris.filter(o => o.x0 > c.x1).map(o => o.x0 - 2.5 - o.g.sz * 0.18), c.isi ? c.r1 : 760, ...tepi.filter(x => x >= c.x1 - 1)), c0 = X.taruh(kiri), ada = X.B.filter(x => x <= batas + 0.5 && x >= kanan).pop();
+      return Object.assign(c, {c0, c1: ada ?? X.taruh(Math.max(c0 + 2, Math.min(batas, kanan + 4)))});
+    }
+    const batas = Math.max(...sebaris.filter(o => o.x1 < c.x0).map(o => o.x1 + 2), 24, ...tepi.filter(x => x <= c.x0 + 1)), c1 = X.taruh(kanan), ada = X.B.find(x => x >= batas - 0.5 && x <= c.x0 - 3);
+    return Object.assign(c, {c1, c0: ada ?? X.taruh(Math.min(c1 - 2, Math.max(batas, c.x0 - 6)))});
+  },
+  // Nilai satu sel: rujukan ke lembar Data bila isinya berasal dari sana, angka bila rupiah, selain itu teks atau teks bergaya campur
+  tataNilai(c, cari) {
+    const ujung = c.bagian.length - 1, B = c.bagian.map((x, i) => ({teks: i === ujung ? x.teks.trimEnd() : x.teks, g: x.g})), teks = B.map(x => x.teks).join(''), sama = B.every(x => JSON.stringify(x.g) === JSON.stringify(B[0].g));
+    if (c.isi) return cari.isi(c.isi.dataset.isi);
+    const pas = c.b === c.bawah && !/^[\d.]+$/.test(teks) ? XL.tataKata(c) : null;
+    if (!sama) return {bagian: pas || B};
+    const rujuk = cari.teks(teks, c.inv, !!c.bagian[0].p.closest('.spj-in')); if (rujuk) return rujuk;
+    const m = teks.match(/^(− )?Rp([\d.]+)$/);
+    return m && c.rata === 'right' ? (m[1] ? -1 : 1) * m[2].replace(/\./g, '') : pas ? {bagian: pas} : teks;
+  },
+  // Excel tidak punya jarak antarhuruf dan membulatkan ukuran huruf ke titik cetak. Selisihnya ditaruh di spasi antarkata, jadi letak tiap kata tetap sama.
+  // null bila selisihnya di bawah 1px, supaya teksnya tetap biasa
+  tataKata(c) {
+    const K = c.bagian.flatMap(x => x.kata.map(([teks, x0]) => ({teks, x0, g: x.g}))), hasil = [], L = (XL.kanvas ||= document.createElement('canvas').getContext('2d'));
+    const lebar = (teks, g, sz = g.sz) => { L.font = `${g.i ? 'italic ' : ''}${/Semi/.test(g.huruf) ? 600 : g.b ? 700 : 400} 100px ${g.huruf === 'Arial' ? 'Arial' : '"Segoe UI"'}`; L.fontKerning = 'none'; return L.measureText(teks).width * Math.round(sz * 600 / 72) / 625; };
+    const taruh = (teks, g) => { const a = hasil[hasil.length - 1]; if (a?.g === g) a.teks += teks; else hasil.push({teks, g}); };
+    let sisa = 0, perlu = false;
+    K.forEach((k, i) => {
+      const isi = k.teks.trimEnd(), next = K[i + 1]; if (!next || isi === k.teks) { taruh(next ? k.teks : isi, k.g); return; }
+      sisa += next.x0 - k.x0 - lebar(k.teks, k.g);
+      if (k.g.i && !next.g.i) sisa -= k.g.sz * 0.29; // Excel memberi jarak ±0,22 em setiap kali potongan miring berakhir
+      if (Math.abs(sisa) < 0.5 || (k.g.i && next.g.i)) { taruh(k.teks, k.g); return; }
+      perlu ||= Math.abs(sisa) >= 0.5;
+      const spasi = lebar(' ', k.g), mau = sisa < 0 ? spasi + sisa : sisa, n = Math.max(1, Math.ceil(mau / spasi)), sz = Math.max(1, Math.round(mau / n / spasi * k.g.sz * 4) / 4), kecil = {...k.g, i: 0, sz};
+      taruh(sisa < 0 ? isi : k.teks, k.g); taruh(' '.repeat(n), kecil);
+      sisa = mau - n * lebar(' ', kecil);
+    });
+    return perlu ? hasil : null;
+  },
+  // Satu halaman cetak menjadi satu lembar
+  susun(buku, name, T, cari, png) {
+    const tetap = [...T.garis.filter(k => k.datar).map(k => ({...k, y: k.di})), ...T.isi.flatMap(k => [{...k, y: k.y0}, {...k, y: k.y1}])];
+    const X = XL.batas([24, ...T.garis.flatMap(g => (g.datar ? [g.x0, g.x1] : [g.di])), ...T.isi.flatMap(k => [k.x0, k.x1]), ...T.gambar.map(k => Math.ceil(k.x + k.w))], [...T.garis.filter(k => !k.datar), ...T.isi.filter(k => k.tegak)].flatMap(k => [k.di ?? k.x0, k.x1])), Y = XL.batas([24, T.y1, ...tetap.map(k => k.y)]), sel = XL.tataSel(T);
+    sel.forEach(c => XL.tataTegak(c, Y, tetap));
+    const bawah = c => Math.min(...sel.filter(o => o.y0 > c.y0 && o.b > c.bawah + 2 && o.x0 < c.x1 && o.x1 > c.x0).map(o => o.y0)); // sel berikutnya di bawahnya
+    sel.forEach(c => { c.y1 = Math.min(c.y1 || Math.min(c.alas, Y.B.find(y => y >= c.perlu) || T.y1), bawah(c)); });
+    cari.lembarBaru();
+    sel.forEach(c => { c.v = XL.tataNilai(c, cari); if (c.v?.bagian && c.rata === 'center') c.rata = 'left'; XL.tataDatar(c, X, sel, T); });
+    Y.B = Y.B.flatMap((y, i, B) => { if (!i) return y; const n = Math.ceil((y - B[i - 1]) / 540); return Array.from({length: n}, (_, k) => Math.round(y - (n - 1 - k) * (y - B[i - 1]) / n)); }); // batas Excel 409 pt per baris
+    const nc = X.B.length - 1, nr = Y.B.length - 1, petak = Array.from({length: nr}, () => []), merges = [], pakai = new Set(), at = (r, k) => (petak[r][k] ||= {g: {}});
+    T.isi.forEach(k => { for (let r = Y.no(k.y0); r < Y.no(k.y1); r++) for (let q = X.no(k.x0); q < X.no(k.x1); q++) at(r, q).g.isi = k.warna; });
+    T.garis.forEach(k => XL.tataGaris(k, X, Y, at, nr, nc));
+    sel.forEach(c => {
+      const r0 = Y.no(c.y0), r1 = Math.max(r0 + 1, Y.no(c.y1)); let a = X.no(c.c0), b = Math.max(a + 1, X.no(c.c1));
+      const bebas = (p, q) => { for (let r = r0; r < r1; r++) for (let k = p; k < q; k++) if (pakai.has(r * 1000 + k)) return false; return true; };
+      while (b - a > 1 && !bebas(a, b)) { if (c.rata === 'left') b--; else a++; }
+      if (!bebas(a, b) && c.bagian[0].teks.trim() === '→') return; // hiasan rute: mengalah pada nama kota yang panjang
+      if (!bebas(a, b)) throw new Error(`isi "${c.bagian[0].teks.slice(0, 40) || c.isi.dataset.isi}" di lembar ${name} tidak mendapat tempat; persingkat atau beri spasi.`);
+      const {v} = c, g = {...c.g, rata: c.rata, tegak: c.tegak, lurus: !c.isi, fmt: typeof (v?.f ? v.v : v) === 'number' ? (/^Rp|^− Rp/.test(c.bagian[0].teks) ? 164 : 3) : 0};
+      for (let r = r0; r < r1; r++) for (let k = a; k < b; k++) { pakai.add(r * 1000 + k); const o = at(r, k); o.g = {...g, ...o.g}; if (r === r0 && k === a) o.v = v; }
+      if (r1 - r0 > 1 || b - a > 1) merges.push(`${colName(a)}${r0 + 1}:${colName(b - 1)}${r1}`);
+    });
+    // Excel membulatkan tiap baris dan kolom ke titik cetak (600 dpi); ukurannya dipilih kumulatif supaya selisih tidak menumpuk
+    const pas = (B, titik) => { let x = 24; return B.slice(1).map((v, i) => { const w = v - B[i] <= 1 ? 1 : Math.max(1, Math.round(v - x)); x += titik(w) / 6.25; return w; }); };
+    const tinggi = pas(Y.B, w => Math.floor(w * 6.27625 + 0.08)), lebar = pas(X.B, w => Math.round(w * 6.25)), rows = [];
+    petak.forEach((k, r) => { rows[r + 1] = {ht: tinggi[r] * 0.75, sel: Array.from(k, (o, q) => (o ? XL.sel(colName(q) + (r + 1), o.v, buku.gaya(o.g)) : ''))}; });
+    const gambar = T.gambar.map(g => { const k = X.B.filter(x => x <= g.x).length - 1, r = Y.B.filter(v => v <= g.y).length - 1; return {...g, png: png.get(g.src), c: k, r: r + 1, dx: g.x - X.B[k], dy: g.y - Y.B[r]}; }).filter(g => g.png);
+    buku.lembar.push({name, tata: true, pisah: XL.tataHalaman(T, Y, sel), cols: lebar.map(w => w / 7), rows, merges, gambar});
+  },
+  // Pemisah halaman: tidak memotong sel, dan blok yang utuh di cetakan (baris tabel, catatan, tanda tangan) tetap utuh
+  tataHalaman(T, Y, sel) {
+    const H = 1080, hasil = [], potong = (y, xs) => xs.some(k => k.y0 < y - 1 && k.y1 > y + 1), blok = T.utuh.filter(k => k.y1 - k.y0 < H);
+    for (let awal = 24; T.y1 - awal > H;) {
+      const muat = Y.B.filter(y => y > awal && y <= awal + H), y = muat.findLast(v => !potong(v, blok) && !potong(v, sel)) ?? muat.findLast(v => !potong(v, sel)) ?? muat.pop();
+      if (!y) break;
+      hasil.push(Y.no(y)); awal = y;
+    }
+    return hasil;
+  },
+  tataGaris(k, X, Y, at, nr, nc) {
+    const gaya = [k.gaya, k.warna];
+    if (k.datar) { const r = Y.no(k.di); for (let q = X.no(k.x0); q < X.no(k.x1); q++) if (r) at(r - 1, q).g.bottom = gaya; else at(r, q).g.top = gaya; return; }
+    const q = X.no(k.di); for (let r = Y.no(k.y0); r < nr && Y.B[r] < k.y1 - 1; r++) { if (q < nc) at(r, q).g.left = gaya; if (q) at(r, q - 1).g.right = gaya; }
+  },
+  // Pencari sel Data menurut teks yang tercetak
+  spjCari(at, rows) {
+    const umum = new Map([[at.no, at.no.v], [at.kwt, at.kwt.v], [at.date, at.date.v], [at.refs, at.refs.v], [at.total, DLG.spjRp(at.total.v)]].map(([o, t]) => [t, XL.spjRef(o.sel, o.v)]));
+    const inv = at.inv.map((v, i) => {
+      const m = new Map(), tambah = (k, o) => m.set(k, [...m.get(k) || [], o]); // nilai kembar: satu daftar, dirujuk berurutan
+      ['ref', 'flight', 'date', 'code', 'air', 'dep', 'org', 'arr', 'des', 'bag'].filter(k => v[k].v).forEach(k => tambah(v[k].v, v[k]));
+      if (rows[i].x.tickets && DLG.spjTickets(rows[i].x.tickets)[0]?.endsWith(' s.d.')) tambah(DLG.spjTickets(rows[i].x.tickets)[0], {...at.pax[i].map(p => p.tiket).find(p => p.v), akhir: ' s.d.'});
+      at.pax[i].forEach(({nama, tiket}) => { if (nama.v) { tambah(nama.v, nama); if (nama.v !== nama.v.toUpperCase()) tambah(nama.v.toUpperCase(), {...nama, besar: 1}); } if (tiket.v) tambah(tiket.v, tiket); });
+      return m;
+    });
+    const satu = (o, teks) => (o.akhir ? {f: `IF(Data!${o.sel}="","",Data!${o.sel}&"${o.akhir}")`, v: teks} : o.besar ? {f: `UPPER(Data!${o.sel})`, v: teks} : XL.spjRef(o.sel, o.v));
+    // Di Invoice hanya isian invoice yang dirujuk: nama yang ditagih bisa kebetulan sama dengan nama penumpang
+    let ke = new Map(); // urutan kemunculan teks di satu lembar
+    const ambil = (m, s, i) => { const k = i + '|' + s, n = ke.get(k) || 0, xs = m.get(s); ke.set(k, n + 1); return xs[Math.min(n, xs.length - 1)]; };
+    const teks = (s, i, invoice) => {
+      const m = invoice ? new Map([...inv[i]].map(([k, xs]) => [k, xs.filter(o => [at.inv[i].ref, at.inv[i].date, at.inv[i].code].includes(o))]).filter(([, xs]) => xs.length)) : inv[i], ekor = s.endsWith(' ·') ? ' ·' : '', xs = s.slice(0, s.length - ekor.length).split(' · ');
+      if (m?.has(s)) return satu(ambil(m, s, i), s);
+      if (m && /^[\d.]+$/.test(s) && s === NUM_ID.format(at.inv[i].due.v)) return {f: 'Data!' + at.inv[i].due.sel, v: at.inv[i].due.v};
+      if (m && (ekor || xs.length > 1) && xs.every(x => m.has(x) && !m.get(x)[0].besar)) { const o = XL.spjGabung(xs.map(x => ambil(m, x, i)), ' · '); return ekor ? {f: `${o.f}&"${ekor}"`, v: o.v + ekor} : o; }
+      return invoice ? undefined : umum.get(s);
+    };
+    return {teks, lembarBaru: () => { ke = new Map(); }, isi: k => (k === 'terbit' ? {f: `IF(Data!${at.place.sel}="","",Data!${at.place.sel}&", ")&Data!${at.date.sel}`, v: [at.place.v, at.date.v].filter(Boolean).join(', ')} : XL.spjRef(at[k].sel, at[k].v))};
+  },
+  spjPetunjuk(buku, lunas) {
+    const G = XL.SPJ_GAYA, s = XL.lembar(buku, 'Petunjuk', [2, 24, 72]);
+    let r = 1;
+    s.isi(r, 1, 2, 'PETUNJUK PAKET SPJ', {sz: 14, b: 1, warna: '142E70'}); r += 2;
+    for (const [k, v] of [
+      ['Data', 'Satu-satunya tempat mengisi. Sel kuning boleh diubah; SPJ, Kuitansi, dan E-tiket mengikutinya. Sel abu-abu berasal dari invoice di aplikasi. Tulisan yang gayanya campur (maskapai di E-tiket, catatan) dan nama berketerangan umur di E-tiket tidak ikut berubah: ubah di aplikasi lalu unduh lagi. Bila isian baru lebih panjang dan terpotong, tinggikan barisnya.'],
+      ['SPJ', 'Surat Pertanggungjawaban Biaya Perjalanan Dinas. Satu baris untuk satu invoice; semua invoice dan penumpang yang dipilih ikut tercantum. Bila kolom maskapai/penerbangan diisi, perihal tidak dicetak; bila nama penumpang juga diisi, rincian pos tiket tunggal cukup ada di Invoice.'],
+      ['Kuitansi', lunas ? 'Tanpa tanda tangan dan stempel. Tempel meterai Rp10.000 di kotaknya, lalu tanda tangan melintasi meterai dan kertas.' : 'Tidak dibuat karena masih ada invoice yang belum lunas.'],
+      ['Invoice', 'Satu lembar per invoice, isinya sama dengan invoice di aplikasi, kecuali kode QR. Untuk mengubah rincian atau jumlah, ubah di aplikasi lalu unduh lagi.'],
+      ['E-tiket', 'Ringkasan per invoice dari rincian yang diisi di aplikasi. Yang belum diisi tidak ditampilkan; cocokkan dengan e-tiket maskapai.'],
+      ['Bukti transfer', 'Lembarnya ada bila gambarnya dipilih saat membuat paket; bila tidak, lampirkan sendiri. Penerima transfer = nama pemilik rekening tujuan yang tertulis di bukti transfer; cocokkan dengan rekening di Invoice.'],
+      ['Slogan', 'Baris paling bawah setiap surat mengikuti slogan dan bidang usaha di menu Atur.'],
+      ['Terbilang', 'Ditulis aplikasi menurut total invoice, jadi tidak berubah bila angka diubah di Excel.'],
+      ['Mencetak', 'Ctrl+P, pilih "Cetak Seluruh Buku Kerja", kertas A4, skala 100%. Tata letaknya diatur untuk Excel di Windows; di program lain letaknya bisa sedikit bergeser. Dibanding cetakan aplikasi, letak tulisan bisa berbeda sampai sekitar 0,6 mm dan jarak antarhuruf judul lebih rapat; untuk dokumen resmi, cetak PDF dari aplikasi. Lembar Petunjuk dan Data tidak perlu dilampirkan.']]) { s.isi(r, 1, 1, k, G.tebal); s.isi(r++, 2, 2, v, {...G.isi, bottom: ['thin', 'E0E0E0']}); }
+  },
+  async spjBuku(rows, h, total, lunas) {
+    const buku = XL.buku(), hal = DLG.spjHalaman(rows, h, total, lunas), png = new Map(), n = {};
+    XL.spjPetunjuk(buku, lunas);
+    const cari = XL.spjCari(XL.spjData(buku, rows, h, total, lunas), rows), nama = x => { const k = x.dataset.lembar; n[k] = (n[k] || 0) + 1; return /^(SPJ|Kuitansi)$/.test(k) ? k : `${k} ${n[k]}`; };
+    for (const x of hal.flatMap(p => [...p.querySelectorAll('img')])) if (!png.has(x.src)) png.set(x.src, (await XL.png(x.src))?.png);
+    const f = await XL.bingkai(hal);
+    try { hal.forEach(x => XL.susun(buku, nama(x), XL.tata(x), cari, png)); } finally { f.remove(); }
+    return XL.bukuBytes(buku);
+  },
+});
 
 /* ---------- Pemeriksaan isi file ---------- */
 // ugCheck (serentak) dan ugCheckAsync (memberi jeda per UG_CHUNK baris) menjalankan langkah yang sama persis
