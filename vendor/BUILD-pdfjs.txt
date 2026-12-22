@@ -1,0 +1,15 @@
+pdf.js di folder ini: pdfjs-dist 6.4.299 (Apache-2.0, rilis 3 Okt 2026), dibundel ulang menjadi skrip biasa (IIFE)
+karena build resmi pdf.js 4+ hanya berupa modul ES yang diblokir peramban bila aplikasi dibuka dari file://.
+
+Cara membangun ulang (di folder kerja terpisah, BUKAN di folder aplikasi):
+  npm install --ignore-scripts pdfjs-dist@6.4.299 esbuild@0.28.2
+  npm audit signatures                                   (harus: verified attestations)
+  masuk-pdf.mjs    : import * as L from 'pdfjs-dist/build/pdf.mjs'; globalThis.pdfjsLib = L;
+  masuk-worker.mjs : import 'pdfjs-dist/build/pdf.worker.mjs';      (mengisi globalThis.pdfjsWorker)
+  esbuild masuk-pdf.mjs    --bundle --format=iife --target=es2022 --minify --legal-comments=eof --outfile=pdf.min.js
+  esbuild masuk-worker.mjs --bundle --format=iife --target=es2022 --minify --legal-comments=eof --outfile=pdf.worker.min.js
+Lalu perbarui SHA256SUMS.txt dan jalankan tests\uji.html + cek-vendor.ps1.
+
+Worker berjalan di thread utama (globalThis.pdfjsWorker), tidak ada Worker/fetch/import dinamis (CSP default-src 'none').
+Batasan: gambar JPEG 2000 (JPX) di PDF memerlukan modul wasm yang tidak dimuat (CSP), jadi gambar jenis itu dilewati;
+boarding pass/e-tiket contoh tidak memakai JPX (21 PDF contoh terbaca identik dengan pdf.js 3.11.174).

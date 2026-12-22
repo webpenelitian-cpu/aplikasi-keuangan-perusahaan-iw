@@ -904,6 +904,273 @@ Object.assign(XL, {
   },
 });
 
+/* ---------- Isian SPJ dari berkas (P-0331) ----------
+   E-tiket PDF, buku Excel/CSV "Data" SPJ, atau teks tempel menjadi USULAN isian; semuanya dibaca di perangkat ini.
+   Yang tidak pasti dikosongkan beserta catatannya, tidak pernah ditebak. */
+Object.assign(XL, {
+  ISI_MAKS: {berkas: 10, hal: 10, butir: 20000, huruf: 200000, ms: 20000},
+  TIK_NO: '(?=[A-Z0-9]?[A-Z])[A-Z0-9]{2} ?\\d{1,4}[A-Z]?',
+  // Isian yang berlaku untuk satu penerbangan saja: dikosongkan bila berkas memuat beberapa penerbangan
+  TIK_RUAS: ['air', 'cls', 'code', 'dep', 'arr', 'org', 'des', 'orgAp', 'desAp', 'fly', 'land', 'bag', 'tickets'],
+  isiJenis(b) {
+    const awal = String.fromCharCode(...b.subarray(0, 1024));
+    return awal.includes('%PDF-') ? 'pdf' : awal.startsWith('PK\x03\x04') ? 'xlsx' : 'teks';
+  },
+  // CSV dari Excel bisa UTF-8 atau ANSI Windows; isi biner ditolak
+  isiTeks(b) {
+    if (b.subarray(0, 4096).includes(0)) throw new Error('Jenis berkas belum didukung. Pilih PDF e-tiket, .xlsx, atau .csv.');
+    try { return new TextDecoder('utf-8', {fatal: true}).decode(b); } catch { return new TextDecoder('windows-1252').decode(b); }
+  },
+  // Baris menurut urutan berkas; celah lebar di satu baris berarti sel lain dan ditandai tab
+  pdfGaris(butir) {
+    let teks = '', ujung = null;
+    for (const x of butir) {
+      if (x.str.trim() && ujung !== null && x.transform[4] - ujung > 0.6 * Math.abs(x.height || 10)) teks += '\t';
+      teks += x.str;
+      if (x.str.trim()) ujung = x.transform[4] + x.width;
+      if (x.hasEOL) { teks += '\n'; ujung = null; }
+    }
+    return teks + '\n';
+  },
+  // Spasi dirapikan; tab tetap menjadi pemisah sel
+  tikGaris: teks => teks.split(/\r?\n/).map(x => x.split('\t').map(y => y.replace(/[\s\u00a0\u0000-\u001f]+/g, ' ').trim()).filter(Boolean).join('\t')).filter(Boolean),
+  // Hanya teks yang diambil: tanpa menggambar halaman, tanpa huruf tertanam, tanpa jaringan. Berkas dibaca di Worker sendiri yang dihentikan begitu selesai atau terlalu lama
+  async pdfBaris(b) {
+    await DLG.loadPdf();
+    const L = window.pdfjsLib, M = XL.ISI_MAKS, worker = new L.PDFWorker({verbosity: 0});
+    let lambat = 0;
+    const waktu = new Promise((_, no) => { lambat = setTimeout(() => no(new Error('PDF terlalu lama dibaca; tempel teksnya saja.')), M.ms); });
+    try { return await Promise.race([XL.pdfTeks(L.getDocument({data: b, worker, verbosity: 0, disableFontFace: true, useSystemFonts: false, enableXfa: false, disableAutoFetch: true, disableRange: true, disableStream: true, stopAtErrors: true})), waktu]); }
+    catch (e) { if (e.message === DLG.PDF_PUTUS) window.pdfjsLib = undefined; throw e; } // pdf.js tidak mencoba Worker lagi setelah gagal sekali, jadi dimuat ulang
+    finally { clearTimeout(lambat); worker.destroy(); }
+  },
+  async pdfTeks(tugas) {
+    const M = XL.ISI_MAKS, tolak = e => { throw new Error(e?.name === 'PasswordException' ? 'PDF dilindungi kata sandi; buka kuncinya dulu.' : /worker/i.test(e?.message) ? DLG.PDF_PUTUS : 'PDF tidak dapat dibuka.', {cause: e}); };
+    const doc = await tugas.promise.catch(tolak);
+    let teks = '';
+    for (let i = 1; i <= Math.min(doc.numPages, M.hal); i++) {
+      teks += XL.pdfGaris(await XL.pdfButir(await doc.getPage(i).catch(tolak)).catch(tolak));
+      if (teks.length > M.huruf) throw new Error('Isi PDF terlalu besar; tempel teks e-tiketnya saja.');
+    }
+    const lines = XL.tikGaris(teks);
+    if (!lines.length) throw new Error('PDF ini berupa gambar tanpa teks; isi manual atau tempel teksnya.');
+    return {lines, catatan: doc.numPages > M.hal ? [`Hanya ${M.hal} halaman pertama yang dibaca.`] : []};
+  },
+  // Potongan teks satu halaman; berhenti begitu melewati batas, tidak menunggu seluruh halaman
+  async pdfButir(hal) {
+    const alir = hal.streamTextContent().getReader(), butir = [];
+    for (let huruf = 0; ;) {
+      const {done, value} = await alir.read(); if (done) return butir;
+      butir.push(...value.items.filter(x => x.str !== undefined));
+      huruf += value.items.reduce((n, x) => n + (x.str || '').length, 0);
+      if (butir.length > XL.ISI_MAKS.butir || huruf > XL.ISI_MAKS.huruf) { alir.cancel(new Error('cukup')).catch(() => {}); return [{str: ' '.repeat(XL.ISI_MAKS.huruf), hasEOL: true}]; }
+    }
+  },
+  // "17 Des 2026", "Kamis, 17 Desember 2026", "17 December 2026", atau 2026-12-17. Angka bergaris miring ditolak: urutan hari dan bulannya tidak pasti
+  TIK_BLN: ['jan', 'feb', 'mar', 'apr', 'mei|may', 'jun', 'jul', 'agu|agt|aug', 'sep', 'okt|oct', 'nov', 'des|dec'],
+  tikTgl(s) {
+    const iso = s.match(/^(\d{4})-(\d\d)-(\d\d)$/), m = s.match(/^(?:[a-z']+,? )?(\d{1,2}) ([a-z]{3,9})\.?,? (\d{4})$/i);
+    if (iso) return cleanDate(s);
+    const b = m ? XL.TIK_BLN.findIndex((x, i) => new RegExp(`^(${x})$`, 'i').test(m[2]) || XL.TIK_PENUH[i].includes(m[2].toLowerCase())) : -1;
+    return b < 0 ? '' : cleanDate(`${m[3]}-${String(b + 1).padStart(2, '0')}-${m[1].padStart(2, '0')}`);
+  },
+  TIK_PENUH: MONTHS_FULL.map((x, i) => [x.toLowerCase(), ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'][i], i === 8 ? 'sept' : '']),
+  tikJam(s) {
+    const m = s.match(/^([01]?\d|2[0-3])[:.]([0-5]\d)( (?:WIB|WITA|WIT))?$/);
+    return m ? `${m[1].padStart(2, '0')}:${m[2]}${m[3] || ''}` : '';
+  },
+  // Huruf berjarak di PDF terbaca terpisah ("D F I CQ 7"); dirapatkan hanya bila semua potongannya pendek
+  tikRapat: s => (s.split(' ').every(x => x.length < 3) ? s.replace(/ /g, '') : s),
+  tikSambung: xs => xs.reduce((a, x) => a + (a && !/\S-$/.test(a) ? ' ' : '') + x, ''),
+  tikNama: s => /^[\p{L}.,'’/ -]{3,80}$/u.test(s) && /\p{L}{2}/u.test(s),
+  // Satu berkas bisa memuat beberapa halaman E-tiket (mis. paket SPJ dua invoice). Judulnya bisa menyatu dengan nama perusahaan di baris yang sama
+  tikBaca(baris) {
+    const lines = baris.map(x => x.replace(/\t/g, ' ')), awal = lines.flatMap((x, i) => (/E-TIKET$/.test(x.replace(/ /g, '')) ? [i] : [])), dok = awal.map((a, i) => lines.slice(a, awal[i + 1])).filter(b => b.some(x => /^RINCIAN PENERBANGAN/i.test(x)));
+    return dok.length ? dok.map(XL.tikSendiri) : [XL.tikUmum(baris)];
+  },
+
+  /* E-tiket berformat aplikasi ini */
+  tikSendiri(b) {
+    const cari = re => b.findIndex(x => re.test(x)), a = cari(/^RINCIAN PENERBANGAN/i), d = cari(/^DETAIL PENUMPANG$/i), p = cari(/^PANDUAN CHECK-IN$/i), akhir = p < 0 ? b.length : p, catatan = [];
+    const kepala = b.slice(1, a), ruas = XL.tikJamLepas(b.slice(a + 1, d < 0 ? akhir : d).flatMap(x => x.split(/(?=Kode booking\b)|(?=→)|(?<=→)/)).map(x => x.trim()).filter(Boolean), b.slice(akhir));
+    const isi = {trip: XL.tikKepala(kepala, 'Jenis'), stat: XL.tikKepala(kepala, 'Status'), ...XL.tikRuas(ruas, XL.tikTgl(b[a].split(' · ')[1] || ''), catatan), ...XL.tikPnp(d < 0 || p < 0 ? [] : b.slice(d + 1, p), catatan)};
+    const n = Math.max(...[/^→$/, /^Kode booking\b/, new RegExp(` · ${XL.TIK_NO}( ·|$)`)].map(re => ruas.filter(x => re.test(x)).length));
+    if (n > 1) {
+      for (const k of XL.TIK_RUAS) isi[k] = '';
+      catatan.splice(0, catatan.length, `Berkas memuat ${n} penerbangan; rincian penerbangan diisi manual.`);
+    }
+    return {ref: XL.tikKepala(kepala, 'Ref.'), isi, catatan};
+  },
+  // PDF cetakan aplikasi ini menulis baris jam ("15:40 → 18:40") di ujung halaman; dikembalikan ke depan kota masing-masing bila letaknya pasti
+  tikJamLepas(ruas, ekor) {
+    const kota = ruas.flatMap((x, i) => (/\([A-Z]{3}\)$/.test(x) ? [i] : [])), jam = ekor.filter(x => x.includes('→')).map(x => x.split('→').map(y => y.trim())), [a, z] = kota;
+    if (ruas.includes('→') || kota.length !== 2 || jam.length !== 1 || !jam[0].every(x => !x || XL.tikJam(x))) return ruas;
+    return [...ruas.slice(0, a), jam[0][0], ...ruas.slice(a, z), '→', jam[0][1], ...ruas.slice(z)].filter(Boolean);
+  },
+  // "Jenis Penerbangan Pergi" sebaris atau di baris berikutnya; nilai yang terlipat ke baris lain tidak dipakai
+  tikKepala(kepala, label) {
+    const i = kepala.findIndex(x => x === label || x.startsWith(label + ' ')); if (i < 0) return '';
+    const sebaris = kepala[i].slice(label.length).trim(), lanjut = kepala[i + (sebaris ? 1 : 2)];
+    return lanjut && !/^(Jenis|Ref\.|Status)( |$)/.test(lanjut) ? '' : sebaris || kepala[i + 1] || '';
+  },
+  tikRuas(ruas, tgl, catatan) {
+    const k = ruas.indexOf('→'), i = ruas.findIndex(x => x.startsWith('Kode booking')), j = ruas.findIndex(x => XL.tikJam(x)), tanpaJam = j < 0 || (k >= 0 && j > k), sebaris = i < 0 ? '' : ruas[i].slice(12).trim();
+    const code = XL.tikRapat(i < 0 ? '' : sebaris || ruas[i + 1] || ''), mulai = i < 0 ? j : i + (sebaris ? 1 : 2), kepala = i >= 0 ? ruas.slice(0, i) : tanpaJam ? [] : ruas.slice(0, j);
+    const A = k < 0 || mulai < 0 ? {} : XL.tikTitik(ruas.slice(mulai, k), 'asal', catatan), B = k < 0 ? {} : XL.tikTitik(ruas.slice(k + 1), 'tujuan', catatan);
+    if (k < 0 && ruas.length > kepala.length + 2) catatan.push('Jam, kota, dan bandara tidak terbaca pasti; isi manual.');
+    const beda = tgl && A.tgl && tgl !== A.tgl;
+    if (beda) catatan.push('Tanggal berangkat tertulis berbeda di berkas; isi manual.');
+    return {...XL.tikMaskapai(XL.tikSambung(kepala)), code: /^[A-Z0-9]{5,8}$/.test(code) ? code : '', fly: beda ? '' : tgl || A.tgl, land: B.tgl, dep: A.jam, org: A.kota, orgAp: A.bandara, arr: B.jam, des: B.kota, desAp: B.bandara};
+  },
+  // Rute ("Jakarta–Denpasar", "BTJ – CGK") bukan kelas
+  tikKelas: s => (/^(Ekonomi|Economy|Premium|Bisnis|Business|First|Eksekutif|Executive|Utama|Promo)\b[\p{L} ()/]*$/iu.test(s) ? s : ''),
+  tikMaskapai(s) {
+    const [nama, no, cls, lagi] = s.split(' · ');
+    return !lagi && new RegExp(`^${XL.TIK_NO}$`).test(no || '') ? {air: `${nama} · ${no}`, cls: XL.tikKelas(cls || '')} : {air: '', cls: ''};
+  },
+  // Jam, "Kota (KODE)", lalu "Bandara · Hari, tanggal" (bisa terlipat). Tanpa kota berkode, baris berikutnya tidak pasti kota atau bandara
+  tikTitik(xs, sisi, catatan) {
+    const jam = XL.tikJam(xs[0] || ''), sisa = jam ? xs.slice(1) : xs, kota = /\([A-Z]{3}\)$/.test(sisa[0] || '') && !/\b(?:Bandara|Bandar Udara|Airport)\b/i.test(sisa[0]) ? sisa[0] : '', ket = XL.tikSambung(kota ? sisa.slice(1) : sisa), p = ket.lastIndexOf(' · ');
+    const tgl = XL.tikTgl(p < 0 ? ket : ket.slice(p + 3)), bandara = tgl ? ket.slice(0, Math.max(p, 0)) : ket;
+    if (!kota && bandara) catatan.push(`Kota dan bandara ${sisi} tidak terbaca pasti; isi manual.`);
+    return {jam, kota, tgl, bandara: kota ? bandara : ''};
+  },
+  // Tabel penumpang: satu baris saja yang menyimpang membuat nama, tiket, dan keterangannya dikosongkan semua
+  tikPnp(xs, catatan) {
+    const baris = [];
+    for (const x of xs) {
+      const n = String(baris.length + 1);
+      if (x === n || x.startsWith(n + ' ')) baris.push([x.slice(n.length).trim()].filter(Boolean));
+      else baris[baris.length - 1]?.push(x);
+    }
+    const P = baris.map(XL.tikBarisPnp), kosong = {names: '', tickets: '', paxInfo: '', pax: '', bag: ''};
+    if (!P.length) return kosong;
+    if (!P.every(Boolean)) { catatan.push('Tabel penumpang tidak terbaca pasti; nama dan nomor tiket diisi manual.'); return kosong; }
+    if (!P.every(x => x.tiket)) catatan.push('Lebih dari satu nomor tiket per penumpang; nomor tiket diisi manual.');
+    const urut = k => P.map(x => x[k]).join('\n'), usia = P.map(x => x.ket.match(/Dewasa|Anak|Bayi/i)?.[0].toLowerCase());
+    return {names: urut('nama'), tickets: P.every(x => x.tiket) ? urut('tiket') : '', paxInfo: P.some(x => x.ket) ? urut('ket') : '', bag: P.every(x => x.bag === P[0].bag) ? P[0].bag : '',
+      pax: usia.every(Boolean) ? ['dewasa', 'anak', 'bayi'].map(u => [usia.filter(x => x === u).length, u]).filter(([n]) => n).map(x => x.join(' ')).join(', ') : ''};
+  },
+  tikBarisPnp(b) {
+    const re = new RegExp(`^(.*?)(?:(?:^|\\s)${XL.TIK_NO} ·)?\\s*(\\d{13}[A-Z0-9]{0,4})(?: (.*))?$`), i = b.findIndex(x => re.test(x)); if (i < 0) return null;
+    const m = b[i].match(re), depan = [...b.slice(0, i), m[1].trim()].filter(Boolean), [nama = '', ket = ''] = depan, sisa = [m[3], ...b.slice(i + 1)].filter(Boolean);
+    const baik = depan.length < 3 && XL.tikNama(nama) && /^((Laki-laki|Perempuan|Dewasa|Anak|Bayi)( · |, |$))*$/i.test(ket), banyak = sisa.some(x => /\d{13}/.test(x)); // beberapa tiket per orang: hanya namanya yang pasti
+    return baik ? {nama, ket, tiket: banyak ? '' : m[2], bag: banyak ? '' : XL.tikSambung(sisa)} : null;
+  },
+
+  /* E-tiket atau dokumen lain: hanya label yang jelas, dan seluruh nilainya harus berbentuk benar. isi(): null = ditolak, '' = bukan untuk bidang ini.
+     Satu nilai yang ditolak atau berbeda membuat bidangnya kosong */
+  TIK_LABEL: {
+    ref: {re: '(?:No\\.? Invoice|Invoice No\\.?|Ref\\.|No\\.)', bebas: 1, isi: s => (/^[A-Z0-9][A-Z0-9/.-]{3,59}$/i.test(s) && /\d/.test(s) ? s : '')},
+    code: {re: '(?:Kode Booking|Booking Code|Booking Ref(?:erence)?|PNR)', bebas: 1, isi(s, titik) { const x = XL.tikRapat(s.replace(/ ?\([^)]*\)$/, '')); return /^(?=.*\d)(?=.*[A-Z])[A-Z0-9]{5,8}$/.test(x) || (titik && /^[A-Z]{6}$/.test(x) && !/^(STATUS|NUMBER|FLIGHT|TICKET|TERBIT|RETURN|DETAIL|ISSUED|AGENCY|AMOUNT|ONLINE|BOOKED|TUJUAN|DURASI|ORIGIN|GARUDA|PROSES|ACTIVE)$/.test(x)) ? x : null; }},
+    noTerbang: {re: '(?:No\\.? Penerbangan|Nomor Penerbangan|Flight (?:No\\.?|Number))', bebas: 1, isi: s => (/^(?=[A-Z0-9]?[A-Z])[A-Z0-9]{2}[ -]?\d{1,4}[A-Z]?$/.test(s) ? s : null)},
+    maskapai: {re: '(?:Maskapai|Airline)', isi: s => (!/^(Lihat|Sesuai|See)\b|\b(Ekonomi|Economy|Premium|Bisnis|Business|First|Eksekutif|Executive|Promo)$/i.test(s) && /^\p{Lu}[\p{L}\d.&-]*( [\p{Lu}\d&][\p{L}\d.&-]*){0,4}$/u.test(s) ? s : null)},
+    cls: {re: '(?:Kelas|Class|Cabin|Kabin)', isi: s => XL.tikKelas(s) || null},
+    bag: {re: '(?:Bagasi|(?:Free )?Baggage(?: Allowance)?)', isi: s => (/^\d{1,2} ?(kg|pcs?|koli)( \+ (kabin )?\d{1,2} ?(kg|pcs?))?$/i.test(s) ? s : null)},
+    dep: {re: '(?:Berangkat|Keberangkatan|Departure)', isi: s => XL.tikWaktu(s, 2)}, fly: {re: '(?:Berangkat|Keberangkatan|Departure)', isi: s => XL.tikWaktu(s, 1)},
+    arr: {re: '(?:Tiba|Kedatangan|Arrival)', isi: s => XL.tikWaktu(s, 2)}, land: {re: '(?:Tiba|Kedatangan|Arrival)', isi: s => XL.tikWaktu(s, 1)},
+    org: {re: '(?:Asal|Origin)', isi: s => XL.tikKota(s)}, des: {re: '(?:Tujuan|Destination)', isi: s => XL.tikKota(s)},
+  },
+  TIK_ORANG: {
+    names: {re: '(?:Nama Penumpang|Passenger Name)', isi: s => (XL.tikNama(s) && !/\b(Dewasa|Anak|Bayi|Adult|Child|Infant)$/i.test(s) ? s : null)},
+    tickets: {re: '(?:(?:No\\.?|Nomor) (?:E-)?Tiket|(?:E-)?Ticket (?:Number|No\\.?))', bebas: 1, isi: s => s.match(/^(\d{3})[- ]?(\d{10})$/)?.slice(1).join('') || null},
+  },
+  tikKota: s => (/^\p{L}[\p{L} .,'/-]{1,53} ?\([A-Z]{3}\)$/u.test(s) ? s : null),
+  // Seluruh nilai harus berupa tanggal, jam, atau tanggal lalu jam. Sisa lain (PM, +1, rentang, kata) = ditolak
+  tikWaktu(s, bagian) {
+    const m = s.match(/^((?:[a-z']+,? )?\d{1,2} [a-z]{3,9}\.?,? \d{4}|\d{4}-\d\d-\d\d)?(?:,| -| pukul| jam)? ?(\d{1,2}[:.]\d\d(?: (?:WIB|WITA|WIT))?)?$/i), tgl = m?.[1] ? XL.tikTgl(m[1]) : '', jam = m?.[2] ? XL.tikJam(m[2]) : '';
+    return !m || (m[1] && !tgl) || (m[2] && !jam) ? null : [tgl, jam][bagian - 1];
+  },
+  // Semua nilai sebuah label, urut letaknya: sesudah titik dua, di sel sebelahnya, atau (bebas) di baris berikutnya
+  tikNilai(lines, d) {
+    const re = new RegExp(`^${d.re}(?: ?(:)|(?= )|$) *(.*)$`, 'i'), S = lines.map(x => x.split('\t'));
+    return S.flatMap((sel, i) => sel.flatMap((x, j) => {
+      const m = x.match(re); if (!m || (!m[1] && !d.bebas)) return [];
+      const bawah = d.bebas && sel.length === 1 && S[i + 1]?.length === 1 ? S[i + 1][0] : '', v = m[2] || sel[j + 1] || bawah, nilai = !v || /\D:|:\D|:$|@/.test(v) || /^([AP]M\b|\+\d)/i.test(sel[j + (m[2] ? 1 : 2)] || '') ? null : d.isi(v, m[1] && m[2]);
+      return v && (nilai !== null || m[1] || /\d/.test(v)) ? [{letak: i * 1000 + j, nilai}] : [];
+    }));
+  },
+  // Nama dan nomor tiket hanya diusulkan berpasangan: satu tiket sah tepat sesudah setiap nama, sehingga tidak bisa tertukar antarpenumpang
+  tikPasang(lines, catatan) {
+    const N = XL.tikNilai(lines, XL.TIK_ORANG.names), T = XL.tikNilai(lines, XL.TIK_ORANG.tickets), urut = [...N.map(x => ({...x, jenis: 'N'})), ...T.map(x => ({...x, jenis: 'T'}))].sort((a, b) => a.letak - b.letak), pola = urut.map(x => x.jenis).join('');
+    // Pasangan yang terulang untuk penerbangan berikutnya dihitung sekali; satu nama dengan dua tiket, atau sebaliknya, tidak pasti
+    const nama = N.map(x => x.nilai), tiket = T.map(x => x.nilai), P = [...new Set(nama.map((x, i) => `${x}\n${tiket[i]}`))].map(x => x.split('\n')), unik = i => new Set(P.map(x => x[i])).size === P.length;
+    const sah = urut.every(x => x.nilai) && (!N.length || (unik(0) && unik(1))) && (/^(NT)+$/.test(pola) || pola === 'TN' || /^T+$/.test(pola));
+    if (urut.length && !sah) catatan.push('Pasangan nama dan nomor tiket tidak pasti; isi manual.');
+    return sah ? {names: P.map(x => x[0]).join('\n'), tickets: [...new Set(tiket)].join('\n')} : {names: '', tickets: ''};
+  },
+  tikUmum(lines) {
+    const isi = {}, catatan = [], ganda = [], orang = XL.tikPasang(lines, catatan);
+    let refs = [];
+    for (const [k, d] of Object.entries(XL.TIK_LABEL)) {
+      const semua = XL.tikNilai(lines, d), sah = [...new Set(semua.map(x => x.nilai).filter(Boolean))];
+      if (k === 'ref') { refs = sah; continue; }
+      isi[k] = sah.length === 1 && semua.every(x => x.nilai !== null) ? sah[0] : '';
+      if ((sah.length || (k === 'noTerbang' && semua.length)) && !isi[k]) ganda.push(k); // nomor penerbangan yang tidak terbaca bisa berarti dua penerbangan
+    }
+    const {maskapai, noTerbang, ...x} = isi, rute = noTerbang && x.org && x.des, hasil = {...x, ...orang, air: maskapai && noTerbang ? `${maskapai} · ${noTerbang}` : '', org: rute ? x.org : '', des: rute ? x.des : ''};
+    if (ganda.length) catatan.push(`Lebih dari satu nilai atau nilai yang tidak jelas untuk ${ganda.map(k => XL.TIK_SEBUT[k]).join(', ')} di berkas; isi manual.`);
+    // Beberapa nomor, waktu, atau kota berarti beberapa penerbangan: rinciannya tidak bisa dipilih
+    if (ganda.some(k => !['cls', 'bag', 'maskapai'].includes(k))) for (const k of XL.TIK_RUAS) hasil[k] = '';
+    return {refs, isi: hasil, catatan, umum: true};
+  },
+  TIK_SEBUT: {code: 'kode booking', maskapai: 'maskapai', noTerbang: 'nomor penerbangan', cls: 'kelas', bag: 'bagasi', dep: 'jam berangkat', arr: 'jam tiba', fly: 'tanggal berangkat', land: 'tanggal tiba', org: 'kota asal', des: 'kota tujuan'},
+
+  /* Lembar Data dari "Unduh Excel" SPJ (xlsx atau disimpan sebagai csv) */
+  SPJ_LABEL: {'Tanggal SPJ / kuitansi': 'date', 'Kepada (instansi)': 'to', Alamat: 'addr', Pelaksana: 'person', 'NIP/NIK': 'nip', 'Tujuan perjalanan dinas': 'dest', 'Dasar (Surat Tugas/SPT No. & tgl)': 'basis', 'Untuk pembayaran (kuitansi)': 'forText', 'Tempat terbit kuitansi': 'place'},
+  SPJ_KOLOM: {'Penerbangan / uraian': 'flight', 'Total (Rp)': 'total', 'Kode booking': 'code', 'Jam berangkat': 'dep', 'Kota asal': 'org', 'Jam tiba': 'arr', 'Kota tujuan': 'des', 'Fasilitas / bagasi': 'bag'},
+  spjBalik({rows, date1904}) {
+    const S = rows.map(r => Array.from({length: 13}, (_, i) => (r.cells[i] === '#GALAT' ? '' : r.cells[i] ?? ''))), teks = v => String(v).trim(), iJ = S.findIndex(r => teks(r[1]) === 'DATA PAKET SPJ'), iV = S.findIndex(r => teks(r[2]) === 'Penerbangan / uraian'), iP = S.findIndex(r => teks(r[2]) === 'Nama penumpang');
+    if (iJ < 0 || iV < iJ || iP < iV) throw new Error('Bukan buku SPJ dari aplikasi ini.');
+    const tgl = v => { try { return typeof v === 'number' ? dateOf(v, '', date1904) : XL.tikTgl(teks(v)); } catch { return ''; } }, head = {};
+    for (const r of S.slice(iJ, iV)) {
+      const k = XL.SPJ_LABEL[teks(r[1])];
+      if (k) head[k] = k === 'date' ? tgl(r[2]) : teks(r[2]);
+      if (teks(r[1]) === 'Tanggal berangkat – kembali') [head.go, head.back = ''] = typeof r[2] === 'number' ? [tgl(r[2])] : teks(r[2]).split(' – ').map(tgl);
+    }
+    const inv = S.slice(iV + 1, iP).filter(r => teks(r[1]) && teks(r[1]) !== 'Total').map(r => XL.spjBalikInv(r, S[iV].map(teks), S.slice(iP + 1)));
+    // Teks "Untuk pembayaran" yang disusun otomatis tidak diusulkan, supaya tetap mengikuti isian
+    if (/^Biaya perjalanan dinas(: .*)? \(/.test(head.forText) && head.forText.endsWith(`(${inv.map(x => x.ref).join(', ')})`)) head.forText = '';
+    return [{kepala: true, isi: head, catatan: []}, ...inv];
+  },
+  // Isi sel sebagai teks; angka ilmiah dari Excel (9,99E+12) sudah kehilangan digit, jadi dianggap kosong
+  spjSel: v => (/^\d+([.,]\d+)?E\+\d+$/i.test(String(v).trim()) ? '' : String(v).trim()),
+  // Excel menyimpan jam yang diketik sebagai pecahan hari (15:40 = 0,6528)
+  spjJam: v => (typeof v === 'number' && v >= 0 && v < 1 ? new Date(Math.round(v * 1440) * 6e4).toISOString().slice(11, 16) : XL.tikJam(String(v).trim())),
+  spjTotal(v) {
+    const s = String(v).trim();
+    return typeof v === 'number' ? v : /^\d+$/.test(s) ? Number(s) : /^\d{1,3}(\.\d{3})+$/.test(s) ? Number(s.replace(/\./g, '')) : null;
+  },
+  // Satu kolom tabel penumpang. Sel kosong di tengah atau isi yang tidak sah mengosongkan seluruh kolom, supaya nama dan tiket tidak bergeser
+  spjKolom(sel, sah) {
+    const xs = sel.map(XL.spjSel), n = xs.findLastIndex(Boolean) + 1, pakai = xs.slice(0, n);
+    return {isi: pakai.every(x => x && sah(x)) ? pakai.join('\n') : '', ragu: sel.some(x => String(x).trim()) && !(n && pakai.every(x => x && sah(x)))};
+  },
+  spjBalikInv(r, judul, pnp) {
+    const isi = {}, ref = String(r[1]).trim(), catatan = [], milik = pnp.filter(x => String(x[1]).trim() === ref), nama = XL.spjKolom(milik.map(x => x[2]), () => true), tiket = XL.spjKolom(milik.map(x => x[3]), x => /^\d{3}[- ]?\d{10}[A-Z0-9]{0,4}$/.test(x));
+    judul.forEach((j, i) => {
+      const k = XL.SPJ_KOLOM[j], v = r[i]; if (!k || k === 'total') return;
+      isi[k] = k === 'dep' || k === 'arr' ? XL.spjJam(v) : XL.spjSel(v);
+      if (!isi[k] && String(v).trim()) catatan.push(`${j} di berkas tidak terbaca pasti; isi manual.`);
+    });
+    if (nama.ragu || tiket.ragu) catatan.push('Tabel penumpang di berkas tidak lengkap atau nomor tiketnya tidak sah; periksa nama dan nomor tiket.');
+    return {ref, total: XL.spjTotal(r[judul.indexOf('Total (Rp)')] ?? ''), isi: {...isi, names: nama.isi, tickets: nama.ragu ? '' : tiket.isi}, catatan};
+  },
+
+  // Satu berkas menjadi satu atau beberapa dokumen usulan: {nama, ref, isi, catatan, kepala?, total?, ragu?}
+  async isiBerkas(f) {
+    if (f.size > XL_MAX_FILE) throw new Error('Berkas lebih dari 5 MB.');
+    const b = new Uint8Array(await f.arrayBuffer()), jenis = XL.isiJenis(b), nama = f.name.slice(0, 80);
+    if (jenis === 'pdf') {
+      const {lines, catatan} = await XL.pdfBaris(b);
+      return XL.tikBaca(lines).map(d => ({...d, nama, catatan: [...d.catatan, ...catatan]}));
+    }
+    if (jenis === 'xlsx') return XL.spjBalik(await readXlsx(b.buffer).catch(e => { throw new Error('Berkas Excel tidak bisa dibaca.', {cause: e}); })).map(d => ({...d, nama}));
+    return XL.isiTempel(XL.isiTeks(b)).map(d => ({...d, nama}));
+  },
+  isiTempel: teks => (teks.slice(0, 200).includes('DATA PAKET SPJ') ? XL.spjBalik(readCsv(teks)) : XL.tikBaca(XL.tikGaris(teks.slice(0, XL.ISI_MAKS.huruf)))),
+});
+
 /* ---------- Pemeriksaan isi file ---------- */
 // ugCheck (serentak) dan ugCheckAsync (memberi jeda per UG_CHUNK baris) menjalankan langkah yang sama persis
 function ugCheck(key, file, update) { const it = ugCheckSteps(key, file, update); let r; while (!(r = it.next()).done); return r.value; }

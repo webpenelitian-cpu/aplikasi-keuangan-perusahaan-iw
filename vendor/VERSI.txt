@@ -3,3 +3,6 @@ Integritas: SHA256SUMS.txt. Kemutakhiran dicek agen pusat-pembaruan.
 
 bwip-js-min.js   bwip-js 4.5.1   MIT   sumber: bwip-js 4.5.1 dari npm (github.com/metafloor/bwip-js)   lisensi: LICENSE-bwip-js.txt
 Dipakai: QR opsional di cetak invoice penjualan (app.js DLG.loadQr), dimuat hanya bila invoice memuat teks QR.
+
+pdf.min.js, pdf.worker.min.js   pdfjs-dist 6.4.299   Apache-2.0   sumber: pdfjs-dist dari npm (github.com/mozilla/pdf.js), dibundel ulang menjadi skrip biasa; resep: BUILD-pdfjs.txt   lisensi: LICENSE-pdfjs.txt
+Dipakai: Isi dari berkas di dialog Cetak SPJ (app.js DLG.loadPdf), dimuat hanya saat pengguna memilih PDF; hanya membaca teks.

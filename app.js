@@ -3951,9 +3951,120 @@ Object.assign(DLG, {
     } catch (err) { console.error(err); toast('File Excel gagal dibuat: ' + err.message); }
   }, 'dibuat'),
 });
+Object.assign(DLG, {
+  /* Isi dari berkas (P-0331): berkas dibaca di perangkat ini, hasilnya hanya usulan; yang dicentang mengisi kotak, penyimpanan tetap lewat Cetak / Unduh Excel */
+  spjUsulNo: 0, // pembacaan yang sudah dibatalkan (ganti centang, tutup dialog) dibuang
+  spjUsulBarisan: [], // {cek, node, baru, lama} yang sedang ditampilkan
+  loadSkrip: src => new Promise((ok, no) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = no; document.head.append(s); }),
+  PDF_PUTUS: 'Pembaca PDF belum terunduh; sambungkan internet sekali.',
+  // Worker-nya berkas asal sendiri (CSP worker-src 'self'), jadi halaman tidak beku dan pembacaan bisa dihentikan
+  async loadPdf() {
+    if (window.pdfjsLib) return;
+    await DLG.loadSkrip('vendor/pdf.min.js').catch(cause => { throw new Error(DLG.PDF_PUTUS, {cause}); });
+    window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
+  },
+  spjTombol(teks, klik, utama) { const b = el('button', {type: 'button', class: utama ? 'btn primary' : 'btn'}, teks); b.onclick = klik; return b; },
+  spjUsulBersih() { DLG.spjUsulNo++; DLG.spjUsulBarisan = []; $('spjUsul').replaceChildren(); },
+  spjUsulSiap() {
+    if (DLG.spjPicked().length) return true;
+    toast('Centang dulu invoice yang akan diisi.');
+    return false;
+  },
+  async spjUsulBuka(files) {
+    const maks = XL.ISI_MAKS.berkas;
+    if (!files.length || !DLG.spjUsulSiap()) return;
+    if (files.length > maks) return toast(`Paling banyak ${maks} berkas sekali baca.`);
+    DLG.spjUsulBersih();
+    const no = DLG.spjUsulNo, hasil = [];
+    $('spjUsul').replaceChildren(el('p', {class: 'muted'}, 'Membaca berkas…'));
+    for (const f of files) {
+      if (no !== DLG.spjUsulNo) return;
+      try { hasil.push(...await XL.isiBerkas(f)); } catch (e) { hasil.push({nama: f.name.slice(0, 80), galat: e?.message || 'Berkas tidak bisa dibaca.'}); }
+    }
+    if (no === DLG.spjUsulNo) DLG.spjUsulPanel(hasil);
+  },
+  spjUsulTempel() {
+    if (!DLG.spjUsulSiap()) return;
+    DLG.spjUsulBersih();
+    const isi = el('textarea', {rows: 6, maxlength: 20000}), nama = 'Teks tempel';
+    const baca = () => { let hasil; try { hasil = XL.isiTempel(isi.value).map(d => ({...d, nama})); } catch (e) { hasil = [{nama, galat: e.message}]; } DLG.spjUsulPanel(hasil); };
+    $('spjUsul').replaceChildren(el('label', {class: 'f'}, 'Tempel teks e-tiket di sini', isi), el('div', {class: 'toolbar'}, DLG.spjTombol('Baca teks', baca), DLG.spjTombol('Batal', DLG.spjUsulBersih)));
+    isi.focus();
+  },
+  // Invoice tujuan [invoice, alasan]: nomor invoice di berkas, lalu kode booking yang sudah diisi, lalu satu-satunya invoice tercentang; bila ada yang bertentangan, pengguna yang memilih
+  spjUsulCocok(d, list) {
+    const refs = d.refs || [d.ref], kenal = refs.filter(x => state.trades.some(t => t.ref === x)), sebut = d.refs ? kenal : refs, isi = t => DLG.spjKotak.get(t.id).querySelector('[data-k="code"]').value.trim();
+    if (sebut.length > 1) return [null, `Berkas menyebut lebih dari satu invoice (${sebut.join(', ')}); pilih sendiri.`];
+    if (sebut.length) { const t = list.find(x => x.ref === sebut[0]); return [t, t ? '' : `Berkas menyebut ${sebut[0] || 'invoice tanpa nomor'}; centang invoicenya atau pilih sendiri.`]; }
+    const kode = d.isi.code ? list.filter(t => isi(t) === d.isi.code) : [], lain = refs.length ? `Nomor ${refs.join(', ')} di berkas bukan invoice di aplikasi ini.` : '';
+    if (kode.length === 1) return [kode[0], lain];
+    if (list.length > 1) return [null, lain];
+    return d.isi.code && isi(list[0]) ? [null, 'Kode booking di berkas berbeda dari yang sudah diisi; pilih invoicenya sendiri.'] : [list[0], lain];
+  },
+  spjUsulSama(k, a, b) {
+    const rapi = s => s.split('\n').map(x => { const y = x.replace(/\s+/g, ' ').trim(); return k === 'names' ? y.replace(/\s*\((dewasa|anak|bayi)\)$/i, '').toLowerCase() : y; }).join('\n').trim();
+    return rapi(a) === rapi(b);
+  },
+  spjUsulPanel(docs) {
+    const list = DLG.spjPicked();
+    DLG.spjUsulBarisan = [];
+    $('spjUsul').replaceChildren(...docs.map(d => DLG.spjUsulDok(d, list)), el('div', {class: 'toolbar'},
+      docs.some(d => !d.galat) && DLG.spjTombol('Terapkan yang dicentang', DLG.spjUsulTerap, true), DLG.spjTombol('Batal', DLG.spjUsulBersih)));
+    DLG.spjUsulBentrok();
+  },
+  spjUsulDok(d, list) {
+    const judul = el('legend', null, d.nama);
+    if (d.galat) return el('fieldset', null, judul, el('p', null, d.galat));
+    if (d.kepala) return el('fieldset', null, judul, DLG.spjUsulTabel(d, k => $(DLG.SPJ_HEAD[k])));
+    if (!Object.values(d.isi).some(Boolean)) return el('fieldset', null, judul, el('p', null, `Tidak ada isian yang dikenali di ${d.nama}.`), d.catatan.map(x => el('p', {class: 'muted'}, x)));
+    const [cocok, alasan] = DLG.spjUsulCocok(d, list), wadah = el('div'), pilih = el('select', null, el('option', {value: ''}, '(tidak dipakai)'), list.map(t => el('option', {value: t.id}, t.ref)));
+    const isi = () => {
+      const t = list.find(x => x.id === pilih.value);
+      wadah.replaceChildren(...(t ? [DLG.spjUsulTabel(DLG.spjUsulUntuk(d, t), k => DLG.spjKotak.get(t.id).querySelector(`[data-k="${k}"]`))] : []));
+    };
+    pilih.value = cocok?.id || '';
+    pilih.onchange = () => { isi(); DLG.spjUsulBentrok(); };
+    isi();
+    return el('fieldset', null, judul, d.umum && el('p', null, 'Berkas berformat lain: cocokkan setiap baris dengan berkasnya, lalu centang yang benar.'), alasan && el('p', null, alasan), el('label', {class: 'f'}, 'Untuk invoice', pilih), wadah);
+  },
+  // Uraian otomatis dari nama barang tidak diusulkan; total hanya dibandingkan, tidak pernah diisi dari berkas
+  spjUsulUntuk(d, t) {
+    const due = DLG.invNums(t).due, beda = d.total !== undefined && d.total !== null && d.total !== due, isi = {...d.isi};
+    if (isi.flight === DLG.spjPos(t)[0]) delete isi.flight;
+    return {...d, isi, catatan: beda ? [...d.catatan, `Total di berkas ${rp(d.total)}, di aplikasi ${rp(due)}; yang dipakai angka aplikasi.`] : d.catatan};
+  },
+  spjUsulTabel(d, kotak) {
+    const ada = Object.entries(d.isi).filter(([, v]) => v).map(([k, baru]) => ({k, baru, node: kotak(k)})), beda = ada.filter(x => !DLG.spjUsulSama(x.k, x.node.value, x.baru)), sama = ada.length - beda.length;
+    return el('div', null, beda.length > 0 && el('div', {class: 'table-wrap'}, el('table', {class: 'rtable'}, el('thead', null, el('tr', null, ['Bidang', 'Isi sekarang', 'Dari berkas', 'Pakai'].map(x => el('th', null, x)))), el('tbody', null, beda.map(x => DLG.spjUsulBaris(x, d.umum))))),
+      sama > 0 && el('p', {class: 'muted'}, `${sama} bidang sudah sama.`), d.catatan.map(x => el('p', {class: 'muted'}, 'Catatan: ' + x)));
+  },
+  // Tercentang hanya bila kotaknya masih kosong dan formatnya dikenal pasti (e-tiket aplikasi ini atau lembar Data); nilai yang terlalu panjang tidak dipotong dan tidak bisa dipakai
+  spjUsulBaris({node, baru}, umum) {
+    const label = node.closest('label').firstChild.textContent, panjang = node.maxLength > 0 && baru.length > node.maxLength, teks = s => (node.type === 'date' ? fmtDate(s) : DLG.spjLines(s.split('\n')));
+    const cek = el('input', {type: 'checkbox', checked: !umum && !node.value.trim() && !panjang, disabled: panjang, 'aria-label': 'Pakai ' + label});
+    DLG.spjUsulBarisan.push({cek, node, baru, lama: node.value});
+    return el('tr', null, el('td', {'data-label': 'Bidang'}, label), el('td', {'data-label': 'Isi sekarang'}, node.value ? teks(node.value) : '(kosong)'), el('td', {'data-label': 'Dari berkas'}, teks(baru), panjang && el('div', {class: 'muted'}, `terlalu panjang (${baru.length} dari ${node.maxLength})`)), el('td', {'data-label': 'Pakai'}, cek));
+  },
+  // Dua berkas mengusulkan isi berbeda untuk kotak yang sama: tidak ada yang dipilihkan
+  spjUsulBentrok() {
+    const B = DLG.spjUsulBarisan = DLG.spjUsulBarisan.filter(x => x.cek.isConnected);
+    for (const x of B) if (B.some(y => y.node === x.node && y.baru !== x.baru)) x.cek.checked = false;
+  },
+  spjUsulTerap() {
+    const dicentang = DLG.spjUsulBarisan.filter(x => x.cek.checked), pakai = dicentang.filter(x => x.node.value === x.lama), diketik = dicentang.length - pakai.length; // yang baru diketik pengguna tidak ditimpa
+    if (!dicentang.length) return toast('Belum ada isian yang dicentang.');
+    for (const x of pakai) { x.node.value = x.baru; x.node.closest('details')?.setAttribute('open', ''); }
+    DLG.spjUsulBersih();
+    toast(`${pakai.length} isian diterapkan.${diketik ? ` ${diketik} isian yang baru Anda ketik tidak ditimpa.` : ''} Periksa dulu, lalu Cetak atau Unduh Excel untuk menyimpannya.`);
+  },
+});
 $('btnSpj').onclick = () => DLG.spjOpen();
-$('spjCust').onchange = () => DLG.spjGanti();
-$('spjList').onchange = () => DLG.spjFieldsFill();
+$('spjCust').onchange = () => { DLG.spjUsulBersih(); DLG.spjGanti(); };
+$('spjList').onchange = () => { DLG.spjUsulBersih(); DLG.spjFieldsFill(); };
+$('spjDialog').addEventListener('close', DLG.spjUsulBersih);
+$('btnSpjBerkas').onclick = () => $('spjBerkas').click();
+$('spjBerkas').onchange = async e => { await DLG.spjUsulBuka([...e.target.files]); e.target.value = ''; };
+$('btnSpjTempel').onclick = () => DLG.spjUsulTempel();
 $('btnCancelSpj').onclick = () => $('spjDialog').close();
 $('btnSpjXlsx').onclick = () => DLG.spjExcel();
 $('spjForm').onsubmit = e => { e.preventDefault(); DLG.spjPrint(); };
