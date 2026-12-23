@@ -3,7 +3,7 @@
 /* Modul ERP: perusahaan bersama (banyak pengguna), penjualan & CRM, pembelian & gudang, akuntansi lanjutan, dan SDM lanjutan.
    Berkas ini dimuat setelah app.js dan memakai fungsi serta data yang sama. */
 
-const APP_VERSION = '70'; // ikut tertulis di nama CACHE sw.js lewat tests/alat/sw-versi.js
+const APP_VERSION = '71'; // ikut tertulis di nama CACHE sw.js lewat tests/alat/sw-versi.js
 const ROLES = {owner: 'Pimpinan', finance: 'Keuangan', sales: 'Penjualan', warehouse: 'Gudang & pembelian', hr: 'SDM', viewer: 'Hanya lihat'};
 const ROLE_VIEWS = {sales: ['dashboard', 'transaksi', 'jualbeli', 'erp', 'hutang', 'unggah', 'laporan', 'panduan', 'pengaturan'], warehouse: ['dashboard', 'transaksi', 'jualbeli', 'erp', 'hutang', 'unggah', 'laporan', 'panduan', 'pengaturan'],
   hr: ['dashboard', 'karyawan', 'unggah', 'laporan', 'panduan', 'pengaturan'], viewer: ['dashboard', 'laporan', 'panduan', 'pengaturan']};
@@ -112,9 +112,7 @@ function flatten(s) {
 const SUBS = ['buckets', 'fin', 'hrdata'];
 const notReady = () => ({buckets: false, fin: false, hrdata: false});
 let bucketStray = 0, shadow = new Map(), remote = new Map(), remoteReady = notReady(), rebuildTimer = null, unwatch = [];
-// companyFresh: data perusahaan belum ada di server, jadi seluruh isi state harus diunggah
-let companyFresh = false;
-const companyShadow = () => { shadow = companyFresh ? new Map() : flatten(state); companyFresh = false; };
+const companyShadow = () => { shadow = flatten(state); };
 // Urutan: kelompok bersama dulu, lalu kelompok ber-uid. Catatan ber-id sama di kelompok ber-uid diabaikan,
 // sehingga peran terbatas tidak bisa menimpa catatan bersama dengan menyalin id-nya ke kelompok miliknya
 const remoteRank = ([key]) => { const [sub, bid] = key.split('/'), p = bid.split('~'); return (p.length === 4 && p[0] !== 'audit' ? 2 : 0) + (sub === 'buckets' && FIN_COLS.has(p[0]) ? 1 : 0); };
@@ -194,6 +192,7 @@ function persistDone(res) {
   } else setSync('Tersimpan di server · ' + new Date().toLocaleTimeString('id-ID', {hour: '2-digit', minute: '2-digit'}));
 }
 function companyPersist() {
+  if (company.lihat) return DLG.lihatTahan();
   claimNewRecords();
   const now = flatten(state), groups = changedGroups(now);
   shadow = now;
@@ -259,6 +258,7 @@ async function openCompany() {
   company = {id: cid, name: coName(co), role: member.role};
   storeKey = KEY + ':co:' + cid;
   localStorage.removeItem(storeKey); // versi lama menyimpan salinan tanpa enkripsi di sini
+  if (await DLG.lihatBuka()) return true;
   await companyWatch();
   unwatch.push(Cloud.watchMember(cid, m => { if (!m?.active || m.role !== company.role) location.reload(); }));
   return companyOpenData(member);
@@ -292,32 +292,163 @@ Object.assign(DLG, {
     return ada === false;
   },
   coMuat: () => location.reload(),
-  // Dialog berhenti: 'lagi' atau 'pribadi' (juga lewat Esc)
-  coTanya: text => new Promise(resolve => {
+  // Dialog berhenti: 'lagi' atau 'pribadi' (juga lewat Esc). muatSaja: data pribadi tidak ditawarkan
+  coTanya: (text, muatSaja, cadangan, judul = 'Perusahaan belum bisa dibuka') => new Promise(resolve => {
     const pilih = v => { dlg.close(); dlg.remove(); resolve(v); };
-    const dlg = el('dialog', {id: 'coStop', 'aria-labelledby': 'coStopT'}, el('h3', {id: 'coStopT', style: 'margin-top:0'}, 'Perusahaan belum bisa dibuka'), el('p', null, text), el('p', {class: 'muted'}, 'Isian di data pribadi tidak masuk ke perusahaan.'),
-      el('div', {class: 'actions'}, el('button', {type: 'button', class: 'btn', id: 'coStopP'}, 'Buka data pribadi'), el('button', {type: 'button', class: 'btn primary', id: 'coStopL'}, 'Coba lagi')));
+    const dlg = el('dialog', {id: 'coStop', 'aria-labelledby': 'coStopT'}, el('h3', {id: 'coStopT', style: 'margin-top:0'}, judul), el('p', null, text), muatSaja ? null : el('p', {class: 'muted'}, 'Isian di data pribadi tidak masuk ke perusahaan.'),
+      el('div', {class: 'actions'}, muatSaja ? null : el('button', {type: 'button', class: 'btn', id: 'coStopP'}, 'Buka data pribadi'), cadangan ? el('button', {type: 'button', class: 'btn', id: 'coStopU'}, 'Unduh cadangan') : null, el('button', {type: 'button', class: 'btn primary', id: 'coStopL'}, judul === 'Perusahaan belum bisa dibuka' ? 'Coba lagi' : 'Buka perusahaan')));
     document.body.append(dlg);
     $('coStopL').onclick = () => pilih('lagi');
-    $('coStopP').onclick = () => pilih('pribadi');
-    dlg.oncancel = e => { e.preventDefault(); pilih('pribadi'); };
+    if (cadangan) $('coStopU').onclick = () => DLG.coUnduh(cadangan);
+    if (!muatSaja) $('coStopP').onclick = () => pilih('pribadi');
+    dlg.oncancel = e => { e.preventDefault(); pilih(muatSaja ? 'lagi' : 'pribadi'); };
     dlg.showModal();
   }),
   // Tidak ada yang ditulis; Coba lagi memuat ulang halaman supaya pantauan data perusahaan dimulai dari awal
-  async coUlang(text) {
-    if (await DLG.coTanya(text + ' Tidak ada yang diubah.') !== 'lagi') return companyStop('');
+  async coUlang(text, cadangan) {
+    if (await DLG.coTanya(text + ' Tidak ada yang diubah.', false, cadangan) !== 'lagi') return companyStop('');
+    DLG.coMuat();
+    return true;
+  },
+  // Sebelum data pribadi disalin: 'salin' atau 'pribadi' (juga lewat Esc). Mengunduh cadangan kembali ke dialog ini
+  coTawar: data => new Promise(resolve => {
+    const pilih = v => { dlg.close(); dlg.remove(); resolve(v); };
+    const dlg = el('dialog', {id: 'coTawar', 'aria-labelledby': 'coTawarT'}, el('h3', {id: 'coTawarT', style: 'margin-top:0'}, 'Salin data pribadi ke perusahaan'),
+      el('p', null, 'Tutup dulu aplikasi di perangkat lain. Isian yang dibuat di sana sesudah ini tetap di data pribadi dan tidak masuk ke perusahaan.'), el('p', null, 'Sebaiknya unduh cadangan dulu. Data pribadi Anda sendiri tidak dihapus.'),
+      el('div', {class: 'actions'}, el('button', {type: 'button', class: 'btn', id: 'coTawarP'}, 'Buka data pribadi'), el('button', {type: 'button', class: 'btn', id: 'coTawarU'}, 'Unduh cadangan'), el('button', {type: 'button', class: 'btn primary', id: 'coTawarS'}, 'Salin ke perusahaan')));
+    document.body.append(dlg);
+    $('coTawarP').onclick = () => pilih('pribadi');
+    $('coTawarS').onclick = () => pilih('salin');
+    $('coTawarU').onclick = () => DLG.coUnduh(data);
+    dlg.oncancel = e => { e.preventDefault(); pilih('pribadi'); };
+    dlg.showModal();
+  }),
+  coUnduh: async data => { if (await DLG.backupTulis(data, true, 'pribadi-')) toast('Cadangan diunduh'); },
+  CO_MAKS: 8 * 1024 * 1024, // satu kiriman Firestore paling besar 10 MiB
+  // Kiriman + taksiran indeks. Diukur di proyek uji 23-12-2026: 35,5 MB (3.557 transaksi) diterima, 37,5 MB (3.763) ditolak; dipakai 80%-nya
+  CO_MAKS_INDEKS: 28e6,
+  // Seluruh isi data awal per kelompok server. Jejak audit milik uid lain (dari backup perusahaan) masuk kelompok tanpa uid,
+  // karena aturan server menolak kelompok uid orang lain; nama pencatatnya tetap ada
+  coAwal(d) {
+    const semula = [state, recOwner], groups = new Map();
+    try {
+      state = sanitizeState(d); recOwner = new Map(); migrate();
+      for (const a of state.audit) if (a.u !== cloudUser.uid) delete a.u;
+      for (const e of flatten(state).values()) {
+        const k = e.sub + '|' + e.bid;
+        if (!groups.has(k)) groups.set(k, {sub: e.sub, bid: e.bid, set: {}});
+        groups.get(k).set[e.rid] = JSON.parse(e.json);
+      }
+    } finally { [state, recOwner] = semula; }
+    return [...groups.values()];
+  },
+  // Taksiran atas ukuran kiriman Firestore (protobuf): isi, nama dan panjang tiap nilai, nama dokumen, dan daftar isian yang ditulis
+  coBit: s => new TextEncoder().encode(s).length,
+  coNilai: x => typeof x === 'string' ? DLG.coBit(x) + 8 : Array.isArray(x) ? x.reduce((n, y) => n + DLG.coNilai(y) + 8, 8) : x && typeof x === 'object' ? Object.entries(x).reduce((n, [k, y]) => n + DLG.coBit(k) + DLG.coNilai(y) + 12, 32) : 12,
+  coBesar: isi => isi.reduce((n, g) => n + 300 + DLG.coNilai(g.set) + Object.keys(g.set).reduce((m, k) => m + DLG.coBit(k) + 12, 0), 0),
+  // Taksiran atas entri indeks otomatis, yang ikut dihitung server: tiap nilai (juga map dan array utuh) naik dan turun, ditambah satu per isi array.
+  // Satu entri = nama dokumen + nama induknya + nama isian + nilai (paling banyak 1.500 byte) + 32
+  coIndeks(isi) {
+    const jalan = (dasar, nama, x) => {
+      const satu = y => dasar + nama + Math.min(1500, DLG.coNilai(y));
+      if (Array.isArray(x)) return 2 * satu(x) + x.reduce((n, y) => n + satu(y), 0);
+      return 2 * satu(x) + (x && typeof x === 'object' ? Object.entries(x).reduce((n, [k, y]) => n + jalan(dasar, nama + DLG.coBit(k) + 1, y), 0) : 0);
+    }, induk = DLG.coBit('companies' + company.id) + 18;
+    return isi.reduce((n, g) => n + jalan(2 * induk + DLG.coBit(g.sub + g.bid) + 34, 2, g.set), 0);
+  },
+  // Sesudah tersalin: adakah catatan di server yang bukan dari kiriman ini? null = tidak terbaca
+  async coAsing(isi) {
+    const n = new Map(isi.map(g => [g.bid, Object.keys(g.set).length]));
+    try { return (await Cloud.serverBuckets(company.id, DLG.coSubs())).some(d => DLG.coIsi([d]) && d.n !== n.get(d.id)); } catch { return null; }
+  },
+  // Kode galat yang memastikan tidak ada yang tertulis; selain ini kiriman mungkin saja sampai
+  CO_TOLAK: {'permission-denied': 'Server menolak data awal perusahaan.', 'invalid-argument': 'Server menolak data awal perusahaan. Kemungkinan datanya terlalu besar untuk disalin sekaligus.', conflict: 'Data pribadi Anda baru saja berubah dari perangkat lain.',
+    'too-big': 'Data pribadi Anda berisi {n} transaksi beserta jejak auditnya, terlalu banyak untuk disalin sekaligus ke perusahaan. Data pribadi tetap bisa dipakai.'},
+  // Mengirim data awal sebelum perusahaan dibuka, lalu memuat ulang halaman supaya yang tampil adalah isi server
+  async coKirim({d, base}) {
+    let isi;
+    try {
+      isi = DLG.coAwal(d);
+      const besar = DLG.coBesar(isi);
+      if (besar > DLG.CO_MAKS || besar + DLG.coIndeks(isi) > DLG.CO_MAKS_INDEKS || isi.some(g => DLG.coBesar([g]) > 1e6)) throw Object.assign(new Error('too-big'), {code: 'too-big'});
+      $('authMsg').textContent = 'Menyalin data ke perusahaan. Jangan tutup aplikasi…';
+      await Promise.race([Cloud.seedCompany(company.id, isi, base), new Promise((_, gagal) => { setTimeout(() => gagal(new Error('tanpa-jawaban')), 9e4); })]);
+      if (await DLG.coAsing(isi)) await DLG.coTanya('Data pribadi sudah tersalin, tetapi perangkat lain menulis ke perusahaan ini pada saat yang sama. Tidak ada yang dihapus atau digabungkan. Unduh cadangan data pribadi, lalu periksa isi perusahaan sebelum mulai mencatat.', true, d, 'Perusahaan berisi catatan lain');
+    } catch (e) {
+      if (Object.hasOwn(DLG.CO_TOLAK, e?.code)) return DLG.coUlang(DLG.CO_TOLAK[e.code].replace('{n}', d.tx.length.toLocaleString('id-ID')), ['too-big', 'invalid-argument'].includes(e.code) ? d : null);
+      // Kiriman sendiri yang jawabannya hilang cukup dimuat ulang; catatan lain berarti data pribadi memang tidak masuk
+      if (e?.code === 'co-filled') { if (await DLG.coAsing(isi)) await DLG.coTanya('Data pribadi kemungkinan TIDAK tersalin, karena perangkat lain sudah lebih dulu menulis ke perusahaan ini. Data pribadi tidak diubah. Unduh cadangan data pribadi, lalu periksa isi perusahaan.', true, d, 'Perusahaan berisi catatan lain'); }
+      else await DLG.coTanya('Belum ada kepastian dari server apakah data sudah tersalin ke perusahaan. Data pribadi Anda tidak berubah. Sambungkan internet, lalu coba lagi.', true);
+    }
     DLG.coMuat();
     return true;
   },
 });
+// "Lihat data pribadi": data pribadi dibuka hanya lihat selagi akun memakai perusahaan. Tidak ada pantauan, dan dua lapis penolak
+// tulisan: companyPersist (lihatTahan) dan semua fungsi Cloud di luar LIHAT_CLOUD
+Object.assign(DLG, {
+  LIHAT_KEY: KEY + ':lihat',
+  LIHAT_TIM: 'Data pribadi hanya bisa dilihat. Kembali ke perusahaan untuk mengisi.',
+  LIHAT_CLOUD: ['enabled', 'redirectPending', 'getUsername', 'getCompanyId', 'getMember', 'getCompany', 'flush', 'signOut'],
+  LIHAT_AKSI: ['openTx', 'openPay', 'openDebt', 'moreTx', 'print', 'reportCsv', 'backup', 'goAccount', 'goDebts', 'logout', 'moreTrade', 'openTrade', 'openItem', 'openVendor', 'openEmp', 'openPayRun', 'printSlip', 'printLabel',
+    'erpTab', 'reconPeriksa', 'moreRecon', 'openOrder', 'openLeave', 'openKasbon', 'openDoc', 'openRev', 'formEdit', 'dJump', 'logMore', 'pdTab', 'lihatKembali'],
+  lihatTolak: a => !!company?.lihat && !DLG.LIHAT_AKSI.includes(a),
+  lihatLupa: () => { try { sessionStorage.removeItem(DLG.LIHAT_KEY); } catch { /* penyimpanan peramban tidak tersedia: penandanya juga tidak pernah ada */ } },
+  // Menu yang boleh dibuka; undefined = semua
+  menuPeran: () => company?.lihat ? undefined : ROLE_VIEWS[company?.role],
+  // Data pribadi yang akan ditampilkan {d, catatan}, atau {tolak} berisi sebabnya
+  async lihatData() {
+    const own = KEY + ':' + cloudUser.uid, gagal = {tolak: 'Data pribadi belum bisa dibaca. Coba lagi saat tersambung internet.'};
+    try {
+      let d = null, catatan = '';
+      if (JSON.parse(localStorage.getItem(own + '-meta'))?.dirty) { d = await personalOpen(JSON.parse(localStorage.getItem(own))); catatan = ' Termasuk isian di perangkat ini yang belum terkirim ke server.'; }
+      else {
+        const p = await personalData();
+        if (p && p.base === null) return {tolak: 'Belum ada data pribadi yang tersimpan di akun ini.'};
+        d = p?.d;
+      }
+      if (+d?.version > DATA_VERSION) return {tolak: 'Data pribadi dibuat oleh versi aplikasi yang lebih baru. Perbarui aplikasi dulu.'};
+      return d && sanitizeState(d).accounts.length ? {d, catatan} : gagal;
+    } catch { return gagal; }
+  },
+  async lihatBuka() {
+    let tanda = null; try { tanda = sessionStorage.getItem(DLG.LIHAT_KEY); } catch { /* penyimpanan peramban tidak tersedia: perusahaan dibuka biasa */ }
+    const r = tanda === cloudUser.uid ? await DLG.lihatData() : null;
+    if (!r?.d) { DLG.lihatLupa(); if (r) alert(r.tolak); return false; }
+    company = {...company, role: 'viewer', lihat: true, lihatCatatan: r.catatan};
+    storeKey = DLG.LIHAT_KEY;
+    Cloud = Object.fromEntries(Object.entries(Cloud).map(([k, f]) => [k, typeof f !== 'function' || DLG.LIHAT_CLOUD.includes(k) ? f : async () => { throw new Error(DLG.LIHAT_TIM); }]));
+    start(r.d);
+    setSync('Data pribadi, hanya lihat');
+    DLG.lihatPita();
+    return true;
+  },
+  // Dipanggil pertama kali oleh start(), sesudah data disesuaikan: itulah isi yang dipertahankan
+  lihatTahan() {
+    const kini = JSON.stringify(state);
+    company.isi ??= kini;
+    if (kini !== company.isi) {
+      state = JSON.parse(company.isi); memo = null;
+      setTimeout(() => toast(DLG.LIHAT_TIM), 0); // sesudah pesan "tersimpan" dari formulirnya
+    }
+    return Promise.resolve();
+  },
+  lihatPita() {
+    $('lihatPita')?.remove();
+    if (company?.lihat) document.querySelector('main').prepend(el('div', {id: 'lihatPita', class: 'notice no-print', role: 'status'}, el('b', null, 'Data pribadi, hanya lihat.'), company.lihatCatatan + ' ', el('button', {class: 'btn sm primary', 'data-act': 'lihatKembali'}, 'Kembali ke perusahaan')));
+  },
+});
 // SATU-SATUNYA jalan menulis data awal perusahaan: pimpinan, dan server memastikan perusahaannya kosong tepat sebelum diisi.
-// Hasil: data pribadi yang akan disalin, atau nilai kembali companyOpenData bila berhenti
+// Hasil: nilai kembali companyOpenData; perusahaannya sendiri dibuka sesudah halaman dimuat ulang
 async function companySeed(member) {
   if (member.role !== 'owner') return DLG.coUlang('Perusahaan ini belum selesai diisi oleh pimpinannya. Minta pimpinan membuka aplikasi lebih dulu, lalu coba lagi.');
   for (;;) {
-    const d = await personalData(), tolak = d && DLG.ptrSalin(d);
+    const p = await personalData(), tolak = p && DLG.ptrSalin(p.d);
     if (tolak) return companyStop(tolak);
-    if (d) return await DLG.coKosong() ? d : DLG.coUlang('Data perusahaan di server belum bisa dipastikan.');
+    if (+p?.d.version > DATA_VERSION) return companyStop('Data pribadi dibuat oleh versi aplikasi yang lebih baru. Perbarui aplikasi dulu.');
+    // Data yang berubah selagi dialog terbuka diketahui dari capnya, di dalam transaksi pengiriman
+    if (p && p.base !== null && await DLG.coTawar(p.d) !== 'salin') return companyStop('');
+    if (p) return await DLG.coKosong() ? DLG.coKirim(p) : DLG.coUlang('Data perusahaan di server belum bisa dipastikan.');
     if (await DLG.coTanya('Data pribadi Anda belum bisa dibaca, jadi perusahaan belum diisi. Tidak ada yang berubah. Coba lagi, atau buka data pribadi dulu supaya isiannya tersinkron.') !== 'lagi') return companyStop('');
   }
 }
@@ -325,7 +456,7 @@ async function companyOpenData(member) {
   const ditahan = localStorage.getItem(coStopKey()) === company.id && !!localStorage.getItem(KEY + ':' + cloudUser.uid);
   if (remoteReady.buckets === 'ditolak') return DLG.coUlang('Data perusahaan ditolak server.');
   const kosong = !companyData().accounts.length && await DLG.coKosong();
-  let data = companyData(); // sesudah menunggu: cuplikan server bisa datang selagi bertanya
+  const data = companyData(); // sesudah menunggu: cuplikan server bisa datang selagi bertanya
   const awal = !DLG.coIsi([...remote].filter(([k]) => DLG.coSubs().includes(k.split('/')[0])).map(([k, r]) => ({id: k.split('/')[1], n: Object.keys(r).length})));
   if (bucketsFromCache && kosong === null) {
     // Offline dan data perusahaan belum pernah tersimpan di perangkat ini. Membuka data kosong berisiko menimpa
@@ -336,14 +467,9 @@ async function companyOpenData(member) {
   }
   setSync(!navigator.onLine ? 'Offline: memakai salinan di perangkat. Perubahan dikirim otomatis saat online.' : 'Tersinkron dengan server perusahaan');
   // Perusahaan masih kosong: pimpinan mengisinya dari data pribadi di server, yang tidak pernah dihapus
-  if (awal) {
-    if (!kosong) return DLG.coUlang('Data perusahaan di server belum bisa dibaca.');
-    data = await companySeed(member);
-    if (typeof data === 'boolean') return data;
-    companyFresh = true;
-  }
+  if (awal) return kosong ? companySeed(member) : DLG.coUlang('Data perusahaan di server belum bisa dibaca.');
   // Pimpinan masih mengirim isinya: peran lain menunggu, supaya tidak menulis kategori bawaan yang nanti kembar
-  else if (member.role !== 'owner' && !data.categories.length) return companySeed(member);
+  if (member.role !== 'owner' && !data.categories.length) return companySeed(member);
   localStorage.removeItem(coStopKey());
   start(data);
   moveFinData();
@@ -359,16 +485,16 @@ async function moveFinData() {
     try { await Cloud.writeBucket(company.id, 'fin', bid, r, []); await Cloud.writeBucket(company.id, 'buckets', bid, {}, ids); } catch { /* pindahan diulang otomatis saat dibuka lagi; tulis fin dulu, baru hapus yang lama */ }
   }
 }
-// Data pribadi terbaru dari server, atau null bila tidak terbaca (gagal, hanya salinan perangkat, rusak, sandi dibatalkan).
+// Data pribadi terbaru dari server {d, base: capnya}, atau null bila tidak terbaca (gagal, hanya salinan perangkat, rusak, sandi dibatalkan).
 // Data bawaan hanya bila server memastikan belum pernah ada isinya dan perangkat ini juga tidak punya
 async function personalData() {
   try {
     const own = KEY + ':' + cloudUser.uid;
     if (JSON.parse(localStorage.getItem(own + '-meta'))?.dirty) return null; // ada isian yang belum terkirim: buka dan kirim dulu
     const r = await Cloud.pull();
-    if (!r) return !localStorage.getItem(own) && await Cloud.neverSaved() ? defaultState() : null;
+    if (!r) return !localStorage.getItem(own) && await Cloud.neverSaved() ? {d: defaultState(), base: null} : null;
     const d = r.fromCache ? null : await personalOpen(JSON.parse(r.payload));
-    return d && sanitizeState(d).accounts.length ? d : null;
+    return d && sanitizeState(d).accounts.length ? {d, base: r.updatedAt} : null;
   } catch { return null; }
 }
 async function personalOpen(d) {
@@ -380,15 +506,15 @@ async function personalOpen(d) {
   return d;
 }
 function applyRole() {
-  const role = company?.role || 'owner', views = ROLE_VIEWS[role];
+  const role = company?.role || 'owner', views = DLG.menuPeran(), lihat = !!company?.lihat;
   document.body.dataset.role = role;
   document.querySelectorAll('nav button').forEach(b => { b.hidden = !!views && !views.includes(b.dataset.view); });
-  document.querySelectorAll('#view-pengaturan .card').forEach((c, i) => { c.hidden = i > 0 && !['owner', 'finance'].includes(role); });
+  document.querySelectorAll('#view-pengaturan .card').forEach((c, i) => { c.hidden = i > 0 && !['owner', 'finance'].includes(role) && !(lihat && c.contains($('btnBackup'))); });
   $('btnWipe').hidden = role !== 'owner';
   $('fileRestore').parentElement.hidden = role !== 'owner';
   $('btnGoUnggah').hidden = role === 'viewer';
   // Laporan yang tampil mengikuti peran
-  const reports = REPORT_ROLES[role];
+  const reports = !lihat && REPORT_ROLES[role];
   if (reports) {
     [...$('rType').options].forEach(o => { if (!reports.includes(o.value)) o.remove(); });
     [...$('rType').querySelectorAll('optgroup')].forEach(g => { if (!g.children.length) g.remove(); });
@@ -401,9 +527,11 @@ const whoAmI = () => cloudInfo?.username ? '@' + cloudInfo.username : 'Pimpinan'
 function companyBoxEl() {
   if (!company) return el('div', {class: 'notice', style: 'margin-bottom:10px'}, el('b', null, 'Perusahaan bersama:'), ' belum aktif. Buat perusahaan agar karyawan bisa masuk dengan akun masing-masing, atau gabung dengan kode undangan.',
     el('div', {style: 'display:flex;gap:8px;flex-wrap:wrap;margin-top:8px'}, el('button', {class: 'btn sm primary', 'data-act': 'createCompany'}, 'Buat perusahaan'), el('button', {class: 'btn sm', 'data-act': 'joinCompany'}, 'Gabung dengan kode')));
+  if (company.lihat) return el('div', {class: 'notice', style: 'margin-bottom:10px'}, el('b', null, company.name), ' · Anda sedang melihat data pribadi.');
   const owner = company.role === 'owner';
   return el('div', {class: 'notice ok', style: 'margin-bottom:10px'}, el('b', null, company.name), ' · peran Anda: ' + (ROLES[company.role] || company.role),
-    el('div', {id: 'memberBox', class: 'muted', style: 'margin-top:6px'}, owner ? el('button', {class: 'btn sm', 'data-act': 'loadMembers'}, 'Kelola anggota') : el('button', {class: 'btn sm danger', 'data-act': 'leaveCompany'}, 'Keluar dari perusahaan')));
+    el('div', {id: 'memberBox', class: 'muted', style: 'margin-top:6px'}, owner ? el('button', {class: 'btn sm', 'data-act': 'loadMembers'}, 'Kelola anggota') : el('button', {class: 'btn sm danger', 'data-act': 'leaveCompany'}, 'Keluar dari perusahaan')),
+    el('div', {style: 'margin-top:8px'}, el('button', {class: 'btn sm', 'data-act': 'lihatPribadi'}, 'Lihat data pribadi')));
 }
 const myUsername = () => cloudInfo?.username || '';
 // Pesan galat server: kode yang dikenal punya pesan khusus, selain itu awalan + kode/pesan asli
@@ -422,8 +550,12 @@ Object.assign(ACTIONS, {
       toast('Perusahaan dibuat. Memuat ulang…'); setTimeout(() => location.reload(), 1000); // data disalin saat aplikasi terbuka kembali
     } catch (e) { toast(cloudErrMsg(e, 'permission-denied', 'Ditolak server: aturan Firestore terbaru belum dipasang.', 'Gagal membuat perusahaan: ')); }
   },
+  lihatPribadi: () => { try { sessionStorage.setItem(DLG.LIHAT_KEY, cloudUser.uid); } catch { return toast('Penyimpanan peramban tidak tersedia, jadi data pribadi belum bisa dibuka di sini.'); } DLG.coMuat(); },
+  lihatKembali: () => { DLG.lihatLupa(); DLG.coMuat(); },
   joinCompany: async () => {
     const code = prompt('Masukkan kode undangan:'); if (!code?.trim()) return;
+    await saving; if (dirty) await pushNow();
+    if (dirty) return toast('Ada isian yang belum tersimpan di server. Selesaikan dulu di Atur → Akun, lalu ulangi.');
     if (!await DLG.coBebas()) return;
     try { await Cloud.joinCompany(code.trim().toLowerCase(), myUsername()); location.reload(); }
     catch (e) { toast(cloudErrMsg(e, 'invite-invalid', 'Kode undangan tidak berlaku.', 'Gagal bergabung: ')); }
@@ -451,7 +583,7 @@ document.addEventListener('change', async e => {
 const ERP_TABS = {customers: ['Pelanggan', ['sales']], quote: ['Penawaran', ['sales']], so: ['Pesanan jual', ['sales']], pr: ['Permintaan beli', ['warehouse']], po: ['PO', ['warehouse']],
   wh: ['Gudang', ['warehouse']], assets: ['Aset', []], journals: ['Jurnal', []], budgets: ['Anggaran', []], centers: ['Pusat biaya', []]};
 let erpTab = 'customers', ordEditing = null, ordKind = 'quote', ordLines = [], formKey = '', formRec = null;
-const erpTabs = () => { const r = company?.role || 'owner'; return Object.entries(ERP_TABS).filter(([, v]) => ['owner', 'finance'].includes(r) || v[1].includes(r)); };
+const erpTabs = () => { const r = company?.lihat ? 'owner' : company?.role || 'owner'; return Object.entries(ERP_TABS).filter(([, v]) => ['owner', 'finance'].includes(r) || v[1].includes(r)); };
 const custOf = id => state.customers.find(c => c.id === id);
 const partyName = o => (ORDER_KINDS[o.kind].side === 'sale' ? custOf(o.partyId) : vendorOf(o.partyId))?.name || '—';
 function orderRemain(o) {
@@ -1125,7 +1257,7 @@ function ownerDash() {
   const lrMonth = last6().map(x => lrData(x + '-01', lastDayOf(x))), target = targetYear(), ly = String(+y - 1);
   const ytd = lrData(y + '-01-01', now), lastYtd = lrData(ly + '-01-01', ly + now.slice(4));
   const act = state.employees.filter(e => empActive(e, ym)).length;
-  return dashPage({title: company?.role === 'viewer' ? 'Ringkasan Perusahaan' : 'Dasbor Pimpinan', sub: 'Kinerja, likuiditas, dan hal yang menunggu keputusan.', alerts: [...integrityIssues(), ...obligations().filter(o => o[0] !== 'ok')],
+  return dashPage({title: company?.role === 'viewer' && !company.lihat ? 'Ringkasan Perusahaan' : 'Dasbor Pimpinan', sub: 'Kinerja, likuiditas, dan hal yang menunggu keputusan.', alerts: [...integrityIssues(), ...obligations().filter(o => o[0] !== 'ok')],
     kpis: [[`Penjualan ${MONTHS[+ym.slice(5) - 1]}`, rp(m.rev), '', delta(m.rev, p.rev)], ['Margin kotor', m.rev ? pct((m.rev - m.hpp) / m.rev * 100) : '—', '', `Laba kotor ${rp(m.rev - m.hpp)}`], [`Laba bersih ${y}`, rp(L.net), L.net >= 0 ? 'in' : 'out', L.ti ? 'Margin ' + pct(L.net / L.ti * 100) : ''],
       ['Kas & bank', rp(totalBalance()), '', `Daya tahan ${rv ? num1(rv) + ' bulan' : '—'}`], ['Piutang lewat tempo', rp(ar.overdue), ar.overdue ? 'out' : '', `${ar.no} tagihan`], ['Menunggu keputusan', String(waitPO.length + waitLv.length), waitPO.length + waitLv.length ? 'out' : '', `${act} karyawan aktif`]],
     chart: trend('Pendapatan dan beban 6 bulan', [{name: 'Pendapatan', vals: lrMonth.map(l => l.ti)}, {name: 'Beban', vals: lrMonth.map(l => l.to)}]),

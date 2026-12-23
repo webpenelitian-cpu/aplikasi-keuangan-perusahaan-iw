@@ -97,12 +97,15 @@ const EMP_STATUS = {pkwtt: 'PKWTT (tetap)', pkwt: 'PKWT (kontrak)', harian: 'Har
 const HR = {umpMode: 'wajib', ump: 0, floor: 0, workDays: 5, jkk: 0.24, jkm: 0.3, jhtCo: 3.7, jhtEe: 2, jpCo: 2, jpEe: 1, kesCo: 4, kesEe: 1,
   jpCap: 11086300, kesCap: 12000000, onJkk: true, onJkm: true, onJht: true, onJp: true, onKes: true};
 
-// PP 55/2022 Pasal 59: jangka waktu PPh final 0,5% per bentuk usaha (tahun pajak sejak terdaftar)
+// Jangka waktu PPh final 0,5% (tahun pajak sejak terdaftar); 0 = tanpa batas tahun.
+// PP 20/2026 (berlaku 22 April 2026) menghapus Pasal 59 PP 55/2022: orang pribadi dan perseroan perorangan tidak lagi dibatasi tahun; koperasi 4 tahun
+// (Pasal 57 ayat (2) huruf f), dan yang masa lamanya habis 2024-2029 sampai 2029 (Pasal II angka 1 huruf b); CV, firma, dan PT biasa hanya menghabiskan sisa masa lamanya (Pasal II angka 1 huruf e). Naskah dibaca 23-12-2026, jdih.kemenkeu.go.id
 const ENTITY = {
-  ptp: {label: 'PT Perorangan', years: 4, badan: true},
+  ptp: {label: 'PT Perorangan', years: 0, badan: true},
   pt:  {label: 'PT (persekutuan modal)', years: 3, badan: true},
-  cv:  {label: 'CV / Firma / Koperasi', years: 4, badan: true},
-  op:  {label: 'Usaha orang pribadi', years: 7, badan: false},
+  cv:  {label: 'CV / Firma / BUMDes', years: 4, badan: true},
+  kop: {label: 'Koperasi', years: 4, badan: true},
+  op:  {label: 'Usaha orang pribadi', years: 0, badan: false},
 };
 const OMZET_CAP = 4800000000; // batas peredaran bruto PPh final UMKM per tahun
 
@@ -579,7 +582,7 @@ async function pushNow() {
 addEventListener('online', () => { if (dirty) pushNow(); });
 // Penanda koneksi di kepala halaman: pengguna tahu isiannya tersimpan di perangkat dan akan dikirim nanti
 function netBadge() { const b = document.getElementById('netBadge'); if (b) b.hidden = navigator.onLine; }
-addEventListener('online', () => { netBadge(); if (company) setSync('Kembali online: mengirim perubahan ke server…'); });
+addEventListener('online', () => { netBadge(); if (company && !company.lihat) setSync('Kembali online: mengirim perubahan ke server…'); });
 addEventListener('offline', () => { netBadge(); setSync('Offline: perubahan tersimpan di perangkat dan dikirim otomatis saat online.'); });
 addEventListener('DOMContentLoaded', netBadge);
 
@@ -891,6 +894,8 @@ const REMOTE = {
   busy: null, held: false, denied: false,
   mine: 0,       // cap isian terakhir di penyimpanan perangkat yang berasal dari tab ini
   loose: false,  // isian terakhir tab ini belum ada di penyimpanan perangkat maupun server
+  penuh: false,  // P-0366: versi server tidak muat di perangkat, jadi dibuka dari memori; isi lama di perangkat tidak disentuh
+  lama: 0,       // cap isi perangkat yang sudah ketinggalan karena versi server yang lebih baru tidak muat
   stale: meta => !state || dirty || meta.updatedAt === syncBase,
   // Dasar versi diambil dari catatan perangkat (server tidak terjangkau)
   recall() {
@@ -899,14 +904,14 @@ const REMOTE = {
     syncBase = payload ? m.base : null; // tanpa isi, perangkat belum punya dasar apa pun; undefined hanya untuk catatan Versi 67
     REMOTE.sent = m.sent || [];
     REMOTE.out = {payload, updatedAt: m.updatedAt, naik: m.naik};
-    REMOTE.mine = m.updatedAt;
+    REMOTE.mine = m.updatedAt; REMOTE.lama = payload && +m.lama || 0;
   },
   async push() {
     try {
       await saving;
       const {payload, updatedAt} = REMOTE.out;
       if (!REMOTE.sent.includes(updatedAt)) REMOTE.sent = [...REMOTE.sent.slice(-19), updatedAt];
-      if (readMeta().updatedAt === updatedAt) writeMeta({updatedAt, base: syncBase, dirty: true, sent: REMOTE.sent, naik: REMOTE.out.naik});
+      if (readMeta().updatedAt === updatedAt) writeMeta({updatedAt, base: syncBase, dirty: true, sent: REMOTE.sent, naik: REMOTE.out.naik, lama: REMOTE.lama || undefined});
       await Cloud.push(payload, updatedAt, deviceId, syncBase, REMOTE.sent, REMOTE.out.naik || DLG.versi(state) > 5 ? 2 : 1);
       REMOTE.done(updatedAt);
     } catch (e) {
@@ -920,7 +925,7 @@ const REMOTE = {
   },
   done(updatedAt) {
     const told = REMOTE.held === 'refused';
-    syncBase = updatedAt; REMOTE.sent = []; REMOTE.held = REMOTE.denied = false;
+    syncBase = updatedAt; REMOTE.sent = []; REMOTE.held = REMOTE.denied = false; REMOTE.lama = 0;
     dirty = REMOTE.out.updatedAt !== updatedAt;
     if (!dirty) REMOTE.loose = false;
     const meta = readMeta();
@@ -961,13 +966,19 @@ const REMOTE = {
     for (let s; s !== saving;) { s = saving; await s; }
     return d === REMOTE.SKIP || !state ? null : {r, d}; // layar terkunci selama membaca: tidak dipakai
   },
-  // Memakai versi server; false bila penyimpanan perangkat menolak (isi lama tetap utuh)
+  // Isi di perangkat ditandai ketinggalan. Isiannya sudah terkirim, disalin, atau dibuang atas pilihan pengguna, jadi tidak dikirim lagi;
+  // dasar 0 (catatan Versi 67) = isian berikutnya selalu diperiksa sebagai bentrok
+  usang(meta = readMeta()) { try { writeMeta({...meta, base: meta.base ?? 0, dirty: false, lama: meta.lama || meta.updatedAt}); } catch { /* catatan lama masih utuh */ } },
+  // Memakai versi server, dari memori bila tidak muat di perangkat; false bila isian tab lain belum bisa diamankan
   accept({r, d}) {
     if (!REMOTE.guard(r.updatedAt)) return false;
-    if (!REMOTE.lega(() => REMOTE.muat(storeKey, r.payload))) return false;
-    syncBase = REMOTE.mine = r.updatedAt; dirty = REMOTE.held = REMOTE.denied = REMOTE.loose = false; REMOTE.sent = [];
+    const muat = REMOTE.lega(() => REMOTE.muat(storeKey, r.payload));
+    if (!muat && localStorage.getItem(storeKey)) REMOTE.usang();
+    REMOTE.penuh = !muat; REMOTE.lama = 0;
+    if (muat) REMOTE.mine = r.updatedAt;
+    syncBase = r.updatedAt; dirty = REMOTE.held = REMOTE.denied = REMOTE.loose = false; REMOTE.sent = [];
     REMOTE.out = {payload: r.payload, updatedAt: r.updatedAt};
-    writeMeta({updatedAt: r.updatedAt, base: r.updatedAt, dirty: false});
+    if (muat) writeMeta({updatedAt: r.updatedAt, base: r.updatedAt, dirty: false});
     if (d === REMOTE.RELOAD) { location.reload(); return true; }
     if (vault && !isEnvelope(JSON.parse(r.payload))) {
       vault = null; // pesannya muncul setelah pesan dari pemanggil
@@ -1020,7 +1031,7 @@ const REMOTE = {
     const old = localStorage.getItem(metaKey());
     try {
       if (!REMOTE.guard()) return false;
-      writeMeta({updatedAt, base: syncBase, dirty: true, sent: REMOTE.sent, naik});
+      writeMeta({updatedAt, base: syncBase, dirty: true, sent: REMOTE.sent, naik, lama: REMOTE.lama || undefined});
       localStorage.setItem(storeKey, payload);
       REMOTE.mine = updatedAt;
       return true;
@@ -1050,7 +1061,7 @@ const REMOTE = {
   // Kata sandi terpasang: salinan yang masih polos ikut dienkripsi; false bila ada yang gagal
   async sealCopies() {
     const v = vault; let ok = true;
-    for (const k of [...conflictKeys(), ...REMOTE.v5()]) {
+    for (const k of [...(REMOTE.penuh ? [storeKey] : []), ...conflictKeys(), ...REMOTE.v5()]) {
       try {
         const raw = localStorage.getItem(k);
         if (!raw || isEnvelope(JSON.parse(raw))) continue;
@@ -1060,11 +1071,17 @@ const REMOTE = {
     }
     return ok;
   },
+  ruang() {
+    if (REMOTE.penuh) return 'Penyimpanan perangkat ini penuh: data dari server dibuka tanpa disimpan di perangkat, jadi perlu internet. Unduh backup di Atur, lalu arsipkan data tahun lama.';
+    return REMOTE.lama ? `Isi ini dari ${new Date(REMOTE.lama).toLocaleDateString('id-ID', {day: 'numeric', month: 'long', year: 'numeric'})}, bukan yang terbaru: versi server yang lebih baru tidak muat di perangkat ini. Sambungkan internet sebelum mengisi.` : '';
+  },
   // Bilah di atas semua menu selama ada salinan atau kiriman yang ditahan; tombolnya membuka Atur → Akun
   badge() {
     const n = cloudUser ? conflictKeys().length : 0, b = $('copyBadge');
-    b.hidden = !REMOTE.held && !REMOTE.loose && !n;
-    b.firstChild.textContent = REMOTE.loose ? 'Isian terakhir BELUM tersimpan di perangkat maupun di server. Jangan tutup aplikasi; unduh backup di Atur.' : REMOTE.held ? 'Isian BELUM tersimpan di server.' : `Ada ${n} salinan data dari konflik sinkron.`;
+    const pesan = REMOTE.loose ? 'Isian terakhir BELUM tersimpan di perangkat maupun di server. Jangan tutup aplikasi; unduh backup di Atur.'
+      : REMOTE.held ? 'Isian BELUM tersimpan di server.' : [REMOTE.ruang(), n ? `Ada ${n} salinan data dari konflik sinkron.` : ''].filter(Boolean).join(' ');
+    b.hidden = !pesan;
+    b.firstChild.textContent = pesan;
   },
   // Layar masuk: ada salinan milik akun mana pun di perangkat ini (tanpa menyebut akun atau isinya)
   leftover() { try { return Object.keys(localStorage).some(k => k.startsWith(KEY + ':') && k.includes('-konflik-')); } catch { return false; } },
@@ -1108,8 +1125,10 @@ function persist() {
     REMOTE.out = {payload, updatedAt, naik};
     if (stored) REMOTE.keepV5(lama);
     REMOTE.loose = !stored;
+    const diketahui = REMOTE.penuh; // bilahnya sudah menjelaskan; tidak diulang di setiap isian
+    if (stored) REMOTE.penuh = false;
     if (stored) REMOTE.drop(old); else REMOTE.badge();
-    if (!stored) toast('Gagal menyimpan di perangkat — segera lakukan backup!');
+    if (!stored && !diketahui) toast('Gagal menyimpan di perangkat — segera lakukan backup!');
     if (cloudUser) { dirty = true; schedulePush(); }
   }).catch(() => toast('Gagal menyimpan di perangkat — segera lakukan backup!'));
   return saving;
@@ -1148,7 +1167,7 @@ function askPassword({title, hint = '', confirm = false}) {
 function lockInfo() { try { return JSON.parse(localStorage.getItem(LOCK_KEY)) || {fails: 0, until: 0}; } catch { return {fails: 0, until: 0}; } }
 function setLockInfo(x) { try { localStorage.setItem(LOCK_KEY, JSON.stringify(x)); } catch { /* penyimpanan peramban tidak tersedia (mode privat/kuota penuh): lanjut tanpa menyimpan */ } }
 
-const COPY_OPEN = 'Ada salinan bentrok lama yang BELUM terenkripsi. Unduh lalu hapus di Atur → Akun.';
+const COPY_OPEN = 'Ada isi atau salinan lama di perangkat ini yang BELUM terenkripsi karena penyimpanan penuh. Unduh lalu hapus salinan bentrok di Atur → Akun, lalu buka ulang aplikasi.';
 function showLock(env) {
   document.body.className = 'locked';
   const msg = $('lockMsg'), btn = $('lockBtn');
@@ -1196,8 +1215,8 @@ function showLock(env) {
 async function lockNow() {
   if (!vault) return;
   await saving;
-  if (!REMOTE.loose) return location.reload(); // muat ulang = semua data di memori ikut terhapus
-  // Isian terakhir hanya ada di memori: yang disisakan hanya bentuk terenkripsinya, dan itulah yang dibuka kembali
+  if (!REMOTE.loose && !REMOTE.penuh) return location.reload(); // muat ulang = semua data di memori ikut terhapus
+  // Isi terbaru hanya ada di memori: yang disisakan hanya bentuk terenkripsinya, dan itulah yang dibuka kembali
   document.querySelectorAll('dialog[open]').forEach(x => x.close());
   vault = state = memo = null; clearTimeout(idleTimer); $('printArea').replaceChildren();
   showLock(JSON.parse(REMOTE.out.payload));
@@ -1235,6 +1254,7 @@ const companyCopies = () => Object.keys(localStorage).filter(k => [':co:', ':co-
 // Salinan bentrok tidak ikut dihapus: pengguna belum tentu sudah melihatnya, dan isinya tidak ada di server
 function leaveDevice() {
   [storeKey, metaKey(), storeKey + '-tanda', LAST_UID_KEY, ACTIVE_KEY, ...REMOTE.v5(), ...companyCopies()].forEach(k => localStorage.removeItem(k));
+  DLG.lihatLupa();
   try { sessionStorage.setItem(IDLE_NOTE_KEY, '1'); } catch { /* penyimpanan peramban tidak tersedia (mode privat/kuota penuh): lanjut tanpa menyimpan */ }
   location.reload();
 }
@@ -1314,7 +1334,7 @@ async function verifyCurrent() {
     // Kata sandi benar bila kuncinya bisa membuka data terenkripsi yang tersimpan
     const key = await deriveKey(pw, vault.salt, vault.iter);
     await saving;
-    await unseal(key, JSON.parse(localStorage.getItem(storeKey)));
+    await unseal(key, JSON.parse(REMOTE.penuh ? REMOTE.out.payload : localStorage.getItem(storeKey)));
     return true;
   } catch { toast('Kata sandi salah'); return false; }
 }
@@ -1609,7 +1629,7 @@ function restoreView() {
 }
 // Halaman yang diingat hanya dibuka bila peran saat ini berhak melihatnya
 function viewAllowed(v) {
-  const allowed = ROLE_VIEWS[company?.role];
+  const allowed = DLG.menuPeran();
   return Object.hasOwn(VIEWS, v) && (!allowed || allowed.includes(v));
 }
 const goView = v => document.querySelector(`nav button[data-view="${v}"]`).click();
@@ -1617,8 +1637,10 @@ const goView = v => document.querySelector(`nav button[data-view="${v}"]`).click
 /* ---------- Pengingat kewajiban (pajak & hukum) ---------- */
 function pphEligibility() {
   const c = state.company, ent = ENTITY[c.entity] || ENTITY.ptp;
-  if (!c.taxYear) return {ent, last: null};
-  return {ent, last: +c.taxYear + ent.years - 1};
+  if (!c.taxYear || !ent.years) return {ent, last: null};
+  const last = +c.taxYear + ent.years - 1;
+  if (ent === ENTITY.kop) return {ent, last: last >= 2024 && last < 2029 ? 2029 : last};
+  return {ent, last: +c.taxYear > 2026 ? 2026 : last}; // CV, firma, dan PT biasa yang mulai sesudah 2026 tidak berhak
 }
 // PPh final masa lalu: sudah disetor, atau sisa yang harus disetor (lewat tanggal 15 = terlambat)
 function pphFinalDue(out, c, now, y, ym, prevYm) {
@@ -1626,7 +1648,7 @@ function pphFinalDue(out, c, now, y, ym, prevYm) {
   const paid = pphPaidFor(prevYm);
   if (pph > 0) out.push(paid >= pph
     ? ['ok', `PPh final masa ${MONTHS_FULL[+prevYm.slice(5) - 1]} ${prevYm.slice(0, 4)} sudah disetor (${rp(paid)}).`]
-    : [now > ym + '-15' ? 'bad' : 'warn', [`Setor PPh final masa ${MONTHS_FULL[+prevYm.slice(5) - 1]} ${prevYm.slice(0, 4)}: `, el('b', null, rp(pph - paid)), `, jatuh tempo 15 ${MONTHS_FULL[+ym.slice(5) - 1]} ${y}.`]]);
+    : [now > ym + '-15' ? 'bad' : 'warn', [`Setor PPh final masa ${MONTHS_FULL[+prevYm.slice(5) - 1]} ${prevYm.slice(0, 4)}: `, el('b', null, rp(pph - paid)), `, jatuh tempo 15 ${MONTHS_FULL[+ym.slice(5) - 1]} ${y}.${c.entity === 'op' ? ' Belum dikurangi peredaran bruto s.d. Rp500 juta setahun yang bebas PPh bagi orang pribadi; hitung manual.' : ''}`]]);
 }
 // Tenggat tahunan: SPT Tahunan (badan 30 April, orang pribadi 31 Maret) dan laporan keuangan PT Perorangan (30 Juni)
 function annualDeadlines(out, c, ent, now, y) {
@@ -1635,14 +1657,26 @@ function annualDeadlines(out, c, ent, now, y) {
   if (c.entity === 'ptp' && +now.slice(5, 7) <= 6)
     out.push(['warn', `Laporan keuangan PT Perorangan tahun ${y - 1} wajib disampaikan ke Menteri Hukum (AHU Online) paling lambat 30 Juni ${y} (PP 8/2021).`]);
 }
-// Batas masa PPh final 0,5% (PP 55/2022)
+// Batas masa PPh final 0,5% (PP 55/2022 jo. PP 20/2026)
 function finalPeriodNotes(out, c, ent, last, y) {
-  if (last && y > last) out.push(['bad', `Masa PPh final 0,5% berakhir di tahun pajak ${last} (${ent.label}: ${ent.years} tahun, PP 55/2022). Sejak ${last + 1} gunakan tarif PPh umum; ubah tarif di menu Atur.`]);
-  else if (last && y === last) out.push(['warn', `Tahun ${y} adalah tahun terakhir PPh final 0,5% untuk ${ent.label} (PP 55/2022).`]);
+  if (!ent.years) return;
+  const kop = ent === ENTITY.kop, dasar = kop ? 'PP 20/2026' : 'PP 55/2022';
+  if (!kop && +c.taxYear >= 2026) out.push([+c.taxYear > 2026 ? 'bad' : 'warn', `${ent.label} yang terdaftar sejak 22 April 2026 tidak lagi memakai PPh final 0,5% (PP 20/2026). Periksa tanggal terdaftar, bentuk usaha, dan tahun mulai di menu Atur.`]);
+  if (!kop && +c.taxYear > 2026) return;
+  if (last && y > last) out.push(['bad', `Masa PPh final 0,5% berakhir di tahun pajak ${last} (${ent.label}${kop ? '' : `: ${ent.years} tahun`}, ${dasar}). Sejak ${last + 1} gunakan tarif PPh umum; ubah tarif di menu Atur.${c.entity === 'cv' ? ' Bila usaha Anda koperasi, pilih Koperasi di Bentuk usaha.' : ''}`]);
+  else if (last && y === last) out.push(['warn', `Tahun ${y} adalah tahun terakhir PPh final 0,5% untuk ${ent.label} (${dasar}).`]);
   if (!c.taxYear) out.push(['warn', ['Isi ', el('b', null, 'tahun mulai PPh final'), ' di menu Atur agar batas masa berlaku PP 55/2022 bisa dipantau.']]);
 }
 // Peredaran bruto setahun terhadap batas Rp4,8 miliar
 function omzetCheck(out, y) {
+  // Orang pribadi dan perseroan perorangan yang pernah lewat batas tidak kembali ke PPh final (PP 20/2026 Pasal 57 ayat (4)), jadi semua tahun lalu diperiksa
+  const semua = ['ptp', 'op'].includes(state.company.entity), awal = semua ? +state.tx.reduce((a, t) => (t.date < a ? t.date : a), y - 1 + '').slice(0, 4) : y - 1;
+  for (let th = y - 1; th >= awal; th--) {
+    const lalu = lrData(th + '-01-01', th + '-12-31').ti;
+    if (lalu <= OMZET_CAP) continue;
+    out.push(['bad', `Peredaran bruto ${th} (${rp(lalu)}) melewati Rp4,8 miliar: tahun pajak ${y} tidak memakai PPh final 0,5%. Periksa tarif di menu Atur.`]);
+    break;
+  }
   const omzet = lrData(y + '-01-01', y + '-12-31').ti;
   if (omzet > OMZET_CAP) out.push(['bad', `Peredaran bruto ${y} (${rp(omzet)}) melewati Rp4,8 miliar: tahun pajak berikutnya tidak lagi memakai PPh final 0,5%.`]);
   else if (omzet > OMZET_CAP * 0.8) out.push(['warn', `Peredaran bruto ${y} sudah ${rp(omzet)} (mendekati batas Rp4,8 miliar PPh final).`]);
@@ -1650,7 +1684,7 @@ function omzetCheck(out, y) {
 function obligations() {
   const out = [], now = today(), y = +now.slice(0, 4), ym = now.slice(0, 7), prevYm = addMonths(ym, -1);
   const c = state.company, {ent, last} = pphEligibility();
-  const finalActive = !last || y <= last;
+  const finalActive = !last || +prevYm.slice(0, 4) <= last;
   if (finalActive && c.pphRate > 0) pphFinalDue(out, c, now, y, ym, prevYm);
   annualDeadlines(out, c, ent, now, y);
   finalPeriodNotes(out, c, ent, last, y);
@@ -2384,7 +2418,7 @@ function neracaTableEl(N) {
   el('p', {style: 'font-size:12px', class: N.diff ? 'out' : 'in'}, N.diff ? '⚠ Tidak seimbang, selisih ' + rp(N.diff) + '. Periksa kode akun kategori.' : '✓ Seimbang: total aset = total liabilitas dan ekuitas.')];
 }
 function notesEl(from, to, N, L) {
-  const c = state.company, ent = ENTITY[c.entity] || ENTITY.ptp, {last} = pphEligibility();
+  const c = state.company, ent = ENTITY[c.entity] || ENTITY.ptp;
   const prive = state.tx.filter(t => inRange(t.date, from, to) && t.type === 'out' && /prive|penarikan pemilik/i.test(catName(t.categoryId))).reduce((s, t) => s + t.amount, 0);
   const debtsOpen = kind => state.debts.filter(d => d.kind === kind && d.date <= N.asOf && remainOf(d, N.asOf) > 0);
   const debtRows = kind => { const l = debtsOpen(kind); return tbl(null, l.length ? l.map(d => el('tr', null, el('td', {style: 'padding-left:24px'}, `${d.party ?? ''} · ${d.ref || '-'} · jatuh tempo ${d.due ? fmtDate(d.due) : '—'}`), el('td', {class: 'num'}, rp(remainOf(d, N.asOf))))) : el('tr', null, el('td', {class: 'muted', style: 'padding-left:24px'}, 'Nihil'), el('td'))); };
@@ -2397,7 +2431,7 @@ function notesEl(from, to, N, L) {
     li('Utang usaha', ` dicatat sebesar nilai tagihan dikurangi pembayaran. Rincian per ${fmtDate(N.asOf)}:`, debtRows('utang')),
     state.items.some(i => i.kind === 'barang') ? li('Persediaan', ` dicatat sebesar biaya perolehan dengan metode rata-rata tertimbang (moving average). Nilai per ${fmtDate(N.asOf)}: ${rp(stockValue(N.asOf))}.`) : null,
     li('Aset tetap', ' dicatat sebesar biaya perolehan. Aset yang didaftarkan di menu ERP → Aset disusutkan otomatis dengan metode garis lurus.'),
-    li('Perpajakan.', ` ${last ? `Entitas memakai PPh final ${String(c.pphRate).replace('.', ',')}% atas peredaran bruto (PP 55/2022) sampai tahun pajak ${last}.` : `Tarif PPh final yang dipakai ${String(c.pphRate).replace('.', ',')}% atas peredaran bruto (PP 55/2022).`} Beban PPh final periode ini termasuk dalam beban usaha.`),
+    li('Perpajakan.', ` ${DLG.pphCatatan()} Beban PPh final periode ini termasuk dalam beban usaha.`),
     li('Pemisahan harta.', ` Penarikan untuk keperluan pribadi pemilik (prive) periode ini: ${rp(prive)}, dicatat sebagai pengurang ekuitas, bukan beban usaha.`),
     li('Laba (rugi)', ` periode ini ${rp(L.net)}.`))];
 }
@@ -2418,6 +2452,19 @@ Object.assign(DLG, {
   reportPeriod: (from, to) => `Periode ${from ? fmtDate(from) : 'awal'} s.d. ${to ? fmtDate(to) : 'sekarang'}`,
   dayBefore: from => (from ? new Date(new Date(from).getTime() - 864e5).toISOString().slice(0, 10) : null),
   extraReport: (type, from, to, period) => bizReport(type, from, to, period) || erpReport(type, from, to, period) || moreReport(type, from, to, period) || null,
+  // Syarat masa PPh final menurut bentuk usaha, untuk menu Atur dan Rekap PPh
+  pphMasa(ent, last) {
+    if (!ent.years) return `PPh final 0,5% tanpa batas jumlah tahun, selama peredaran bruto setahun tidak melebihi Rp4,8 miliar (digabung dengan usaha ${ent.badan ? 'pendiri, suami/istrinya,' : 'suami/istri'} dan perseroan perorangan mereka) menurut PP 20/2026`;
+    if (ent === ENTITY.kop) return `PPh final 0,5% ${last ? `sampai tahun pajak ${last}` : 'selama 4 tahun pajak sejak terdaftar'}, untuk peredaran bruto ≤ Rp4,8 miliar setahun; koperasi yang terdaftar sebelum 22 April 2026 dan masa lamanya habis 2024–2029 memakainya sampai 2029 (PP 20/2026)`;
+    if (last && last < +state.company.taxYear) return 'tidak memakai PPh final 0,5% karena terdaftar sejak 22 April 2026 (PP 20/2026)';
+    return `PPh final 0,5% selama ${ent.years} tahun pajak${last ? `, yaitu ${last - ent.years + 1}–${last}` : ' sejak terdaftar'}, untuk peredaran bruto ≤ Rp4,8 miliar setahun; yang terdaftar sejak 22 April 2026 tidak memakainya (PP 20/2026). Koperasi: pilih Koperasi di Bentuk usaha`;
+  },
+  // Kalimat perpajakan di Catatan atas Laporan Keuangan
+  pphCatatan() {
+    const c = state.company, {last} = pphEligibility(), tarif = String(c.pphRate).replace('.', ',');
+    if (last && last < +c.taxYear) return 'Entitas tidak memakai PPh final 0,5% (PP 20/2026).';
+    return last ? `Entitas memakai PPh final ${tarif}% atas peredaran bruto (PP 55/2022) sampai tahun pajak ${last}.` : `Tarif PPh final yang dipakai ${tarif}% atas peredaran bruto (PP 55/2022).`;
+  },
   pphMonth(ym, rate, last, ids) {
     const bruto = lrData(ym + '-01', lastDayOf(ym)).ti;
     const pph = last && +ym.slice(0, 4) > last ? 0 : Math.floor(bruto * rate);
@@ -2545,7 +2592,7 @@ const CORE_REPORTS = {
         rows.map(r => el('tr', null, el('td', null, `${MONTHS_FULL[+r.ym.slice(5) - 1]} ${r.ym.slice(0, 4)}`), el('td', {class: 'num'}, rp(r.bruto)), el('td', {class: 'num'}, rp(r.pph)),
           el('td', {style: 'white-space:nowrap'}, fmtDate(r.due)), el('td', {class: 'num'}, rp(r.paid)), el('td', null, r.refs), el('td', null, el('span', {class: 'badge ' + r.st[1]}, r.st[0])))),
         el('tr', {class: 'total'}, el('td', null, 'Total'), el('td', {class: 'num'}, rp(sumK('bruto'))), el('td', {class: 'num'}, rp(sumK('pph'))), el('td'), el('td', {class: 'num'}, rp(sumK('paid'))), el('td'), el('td'))),
-      pMuted(`Peredaran bruto mengikuti ${state.company.basis === 'kas' ? 'penerimaan kas' : 'pendapatan akrual'} dari kategori pendapatan (usaha perantara cukup mencatat komisinya). Setor paling lambat tanggal 15 bulan berikutnya lewat kode billing Coretax (KAP-KJS 411128-420); setoran dengan NTPN dianggap telah melaporkan SPT Masa. Isi No. bukti transaksi setoran dengan NTPN agar mudah ditelusuri. ${ent.label}: PPh final berlaku ${ent.years} tahun pajak${last ? ` (s.d. ${last})` : ''}, untuk peredaran bruto ≤ Rp4,8 miliar setahun${ent.badan ? '; badan tidak mendapat pengurangan Rp500 juta' : '; orang pribadi bebas PPh atas peredaran bruto s.d. Rp500 juta setahun (hitung manual)'}.`), signEl()];
+      pMuted(`Peredaran bruto mengikuti ${state.company.basis === 'kas' ? 'penerimaan kas' : 'pendapatan akrual'} dari kategori pendapatan (usaha perantara cukup mencatat komisinya). Setor paling lambat tanggal 15 bulan berikutnya lewat kode billing Coretax (KAP-KJS 411128-420); setoran dengan NTPN dianggap telah melaporkan SPT Masa. Isi No. bukti transaksi setoran dengan NTPN agar mudah ditelusuri. ${ent.label}: ${DLG.pphMasa(ent, last)}${ent.badan ? '; badan tidak mendapat pengurangan Rp500 juta' : '; orang pribadi bebas PPh atas peredaran bruto s.d. Rp500 juta setahun (hitung manual)'}.`), signEl()];
   },
   audit({from, to, period}) {
     const list = state.audit.filter(a => inRange(a.ts.slice(0, 10), from, to)).slice().reverse();
@@ -2605,7 +2652,7 @@ function renderSettings() {
     if (document.activeElement !== $(id)) $(id).value = k === 'pphRate' ? String(c[k]).replace('.', ',') : c[k] ?? '';
   });
   const {ent, last} = pphEligibility();
-  $('taxInfo').textContent = last ? `${ent.label}: PPh final 0,5% berlaku ${ent.years} tahun pajak, yaitu ${c.taxYear}–${last} (PP 55/2022).` : `${ent.label}: PPh final 0,5% berlaku ${ent.years} tahun pajak sejak terdaftar (PP 55/2022).`;
+  $('taxInfo').textContent = `${ent.label}: ${DLG.pphMasa(ent, last)}.`;
   const ubahHapus = (edit, del, id) => el('td', {class: 'num', style: 'white-space:nowrap'}, el('button', {class: 'btn sm', 'data-act': edit, 'data-id': id}, 'Ubah'), ' ', el('button', {class: 'btn sm danger', 'data-act': del, 'data-id': id}, 'Hapus'));
   $('accList').replaceChildren(...state.accounts.map(a => el('tr', null, el('td', null, a.code), el('td', null, a.name), el('td', {class: 'num'}, rp(a.opening)), ubahHapus('editAcc', 'delAcc', a.id))));
   $('catList').replaceChildren(...state.categories.map(c => el('tr', null, el('td', null, c.code), el('td', null, c.name), el('td', null, el('span', {class: 'badge ' + (c.type === 'out' ? 'out' : 'in')}, TYPE_LABEL[c.type])),
@@ -2914,6 +2961,7 @@ const ACTIONS = {
     if (copies && !confirm(`Ada ${copies} salinan dari konflik sinkron yang hanya ada di perangkat ini. Keluar akan menghapusnya. Unduh dulu di Atur → Akun bila masih diperlukan. Tetap keluar?`)) return;
     await Cloud.signOut().catch(() => {});
     [storeKey, metaKey(), LAST_UID_KEY, ACTIVE_KEY, ...mine, ...companyCopies()].forEach(k => localStorage.removeItem(k));
+    DLG.lihatLupa();
     location.reload();
   },
   // Hak penghapusan data pribadi (UU 27/2022 tentang Pelindungan Data Pribadi)
@@ -2938,6 +2986,7 @@ const ACTIONS = {
 document.addEventListener('click', e => {
   const el = e.target.closest('[data-act]');
   if (!el || el.type === 'checkbox' || !Object.hasOwn(ACTIONS, el.dataset.act)) return;
+  if (DLG.lihatTolak(el.dataset.act)) return toast(DLG.LIHAT_TIM);
   ACTIONS[el.dataset.act](el.dataset.id);
 });
 document.addEventListener('change', e => {
@@ -2964,19 +3013,22 @@ async function download(content, name, type) {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   return true;
 }
-$('btnBackup').onclick = async () => {
-  // Backup perusahaan memuat data karyawan, jadi wajib dikunci dengan kata sandi
+// Membuat file cadangan dari data yang diberikan; tidak mengubah data itu. wajibSandi: kata sandi file selalu ditanyakan
+DLG.backupTulis = async (data, wajibSandi, awalan = '') => {
   let lock = vault;
-  if (company) {
+  if (wajibSandi) {
     const pw = await askPassword({title: 'Kata sandi file backup', confirm: true, hint: `Minimal ${MIN_PW} karakter. Simpan baik-baik: file ini tidak bisa dibuka tanpa kata sandi ini.`});
-    if (pw === null) return;
+    if (pw === null) return false;
     const salt = crypto.getRandomValues(new Uint8Array(16));
     lock = {key: await deriveKey(pw, salt, PBKDF2_ITER), salt, iter: PBKDF2_ITER};
-  } else if (!vault && !confirm('Kata sandi belum dipasang, sehingga file backup TIDAK terenkripsi dan bisa dibaca siapa pun yang memegang filenya. Lanjutkan?')) return;
-  state.lastBackup = today();
-  const json = JSON.stringify(state);
-  const content = lock ? JSON.stringify(await seal(lock, json)) : JSON.stringify(state, null, 2);
-  if (await download(content, `backup-keuangan-${today()}${lock ? '-terenkripsi' : ''}.json`, 'application/json')) save();
+  } else if (!vault && !confirm('Kata sandi belum dipasang, sehingga file backup TIDAK terenkripsi dan bisa dibaca siapa pun yang memegang filenya. Lanjutkan?')) return false;
+  const content = lock ? JSON.stringify(await seal(lock, JSON.stringify(data))) : JSON.stringify(data, null, 2);
+  return download(content, `backup-keuangan-${awalan}${today()}${lock ? '-terenkripsi' : ''}.json`, 'application/json');
+};
+$('btnBackup').onclick = async () => {
+  // Backup perusahaan memuat data karyawan, jadi wajib dikunci dengan kata sandi
+  if (!await DLG.backupTulis({...state, lastBackup: today()}, !!company, company?.lihat ? 'pribadi-' : '') || company?.lihat) return;
+  state.lastBackup = today(); save();
 };
 // Isi file backup; yang terenkripsi dibuka dengan kata sandi. null = dibatalkan atau gagal (pesannya sudah ditampilkan).
 async function openBackup(d) {
@@ -5190,7 +5242,7 @@ function start(data) {
 function openStore(key) {
   storeKey = key;
   let raw = null, parsed;
-  try { raw = localStorage.getItem(key); } catch { /* penyimpanan peramban tidak tersedia (mode privat/kuota penuh): lanjut tanpa menyimpan */ }
+  try { raw = REMOTE.penuh ? REMOTE.out.payload : localStorage.getItem(key); } catch { /* penyimpanan peramban tidak tersedia (mode privat/kuota penuh): lanjut tanpa menyimpan */ }
   try { parsed = raw ? JSON.parse(raw) : null; } catch { parsed = {broken: true}; }
   if (isEnvelope(parsed)) {
     if (!hasCrypto) { document.body.className = ''; document.body.replaceChildren(el('p', {style: 'padding:20px'}, 'Data terenkripsi hanya bisa dibuka lewat alamat https.')); return; }
@@ -5378,6 +5430,14 @@ Object.assign(DLG, {
   },
   // Tulisan terakhir di server berasal dari perangkat ini. Tanpa catatan versi (naik dari Versi 67) cukup penulisnya
   accOwn: (remote, meta) => remote.deviceId === deviceId && (meta.base === undefined || (meta.sent || []).includes(remote.updatedAt)),
+  // Memakai versi server saat akun dibuka. Tidak muat di perangkat: dibuka dari memori, dan isi lama ditandai ketinggalan
+  accTake(remote, meta, hasLocal) {
+    REMOTE.penuh = !REMOTE.lega(() => REMOTE.muat(storeKey, remote.payload));
+    if (!REMOTE.penuh) { writeMeta({updatedAt: remote.updatedAt, base: remote.updatedAt, dirty: false}); return REMOTE.recall(); }
+    if (hasLocal) REMOTE.usang(meta);
+    syncBase = remote.updatedAt; REMOTE.lama = 0; REMOTE.sent = [];
+    REMOTE.out = {payload: remote.payload, updatedAt: remote.updatedAt};
+  },
   // Data akun saat dibuka; mengembalikan apakah server terjangkau
   async accPull() {
     let remote = null, reachable = true;
@@ -5388,11 +5448,8 @@ Object.assign(DLG, {
     dirty = !!local && meta.dirty !== false;
     if (reachable) {
       const plan = DLG.accPlan(remote, meta, !!local);
-      if (plan.take) {
-        if (!REMOTE.lega(() => REMOTE.muat(storeKey, remote.payload))) localStorage.setItem(storeKey, remote.payload);
-        writeMeta({updatedAt: remote.updatedAt, base: remote.updatedAt, dirty: false});
-        REMOTE.recall();
-      } else { syncBase = plan.base; if (!plan.dirty && local) writeMeta({updatedAt: meta.updatedAt, base: plan.base, dirty: false, naik: meta.naik}); }
+      if (plan.take) DLG.accTake(remote, meta, !!local);
+      else { syncBase = plan.base; if (!plan.dirty && local) writeMeta({updatedAt: meta.updatedAt, base: plan.base, dirty: false, naik: meta.naik}); }
       dirty = plan.dirty;
     }
     cloudReachable = reachable; // data tanpa akun digabung di start(), setelah data akun terbuka

@@ -249,7 +249,25 @@ export function watchBuckets(cid, sub, cb, onDenied) {
 // Jawaban server, bukan salinan perangkat; gagal = galat. [{id, n}] = kelompok dan banyaknya catatan
 export async function serverBuckets(cid, subs) {
   const s = await Promise.all(subs.map(sub => F.getDocsFromServer(F.collection(db, 'companies', cid, sub))));
+  if (s.some(x => x.metadata.hasPendingWrites)) throw err('pending'); // tercampur tulisan perangkat ini yang belum sampai: bukan bukti isi server
   return s.flatMap(x => x.docs.map(d => ({id: d.id, n: Object.keys(d.data().r || {}).length})));
+}
+// Isi awal perusahaan dalam SATU transaksi: server berisi semuanya atau tidak sama sekali, dan saat luring langsung gagal tanpa antrean
+// yang bisa menimpa perusahaan belakangan. base = cap data pribadi yang disalin (null = belum pernah ada)
+export async function seedCompany(cid, groups, base) {
+  // Yang harus kosong: dokumen inti dan setiap dokumen yang akan ditulis, kecuali kategori dan audit (lihat DLG.coIsi)
+  const inti = [...new Set([...['settings~~0', 'accounts~~0', 'accounts~~1', 'accounts~~2', 'accounts~~3'].map(id => 'buckets/' + id), ...groups.filter(g => !/^(categories|audit)~/.test(g.bid)).map(g => g.sub + '/' + g.bid)])].map(k => coDoc(cid, ...k.split('/')));
+  await F.runTransaction(db, async tx => {
+    const [meta, ...isi] = await Promise.all([dataDoc('meta'), ...inti].map(ref => tx.get(ref)));
+    if (isi.some(s => Object.keys(s.data()?.r || {}).length)) throw err('co-filled');
+    if ((meta.data()?.updatedAt ?? null) !== base) throw err('conflict');
+    // Kategori yang sudah ada di server tidak ditimpa
+    const kat = groups.filter(g => g.bid.startsWith('categories~')), ada = await Promise.all(kat.map(g => tx.get(coDoc(cid, g.sub, g.bid)))), punya = new Map(kat.map((g, i) => [g, ada[i].data()?.r || {}]));
+    for (const g of groups) {
+      const k = Object.keys(g.set).filter(x => !Object.hasOwn(punya.get(g) || {}, x));
+      if (k.length) tx.set(coDoc(cid, g.sub, g.bid), {r: Object.fromEntries(k.map(x => [x, g.set[x]]))}, {mergeFields: k.map(x => new F.FieldPath('r', x))});
+    }
+  });
 }
 export const neverSaved = async () => !(await F.getDocFromServer(dataDoc('meta'))).exists();
 // Satu kelompok = satu penulisan; hanya data yang berubah yang ditimpa, jadi dua pengguna tidak saling menghapus
